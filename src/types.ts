@@ -1,0 +1,166 @@
+/**
+ * Shapes for spark's wire format, decoded with `keepCase: true` so field names
+ * match the .proto files verbatim. These describe the decode boundary — the
+ * protobuf runtime hands back plain objects, so these are assertions about what
+ * spark sends, not guarantees the compiler can check.
+ */
+
+export type SamplerMode = 'EXECUTION' | 'ALLOCATION';
+
+export interface WindowStatistics {
+    ticks?: number;
+    cpu_process?: number;
+    cpu_system?: number;
+    tps?: number;
+    mspt_median?: number;
+    mspt_max?: number;
+    players?: number;
+    entities?: number;
+    tile_entities?: number;
+    chunks?: number;
+    start_time?: number;
+    end_time?: number;
+    duration?: number;
+}
+
+export interface PlatformMetadata {
+    name?: string;
+    version?: string;
+    minecraft_version?: string;
+    brand?: string;
+    spark_version?: number;
+}
+
+export interface SamplerMetadata {
+    start_time?: number;
+    end_time?: number;
+    interval?: number;
+    comment?: string;
+    number_of_ticks?: number;
+    sampler_mode?: SamplerMode;
+    sampler_engine?: 'JAVA' | 'ASYNC';
+    platform_metadata?: PlatformMetadata;
+    platform_statistics?: unknown;
+    system_statistics?: unknown;
+}
+
+export interface RawStackTraceNode {
+    class_name?: string;
+    method_name?: string;
+    parent_line_number?: number;
+    line_number?: number;
+    method_desc?: string;
+    times?: number[];
+    children_refs?: number[];
+}
+
+export interface RawThreadNode {
+    name?: string;
+    /** The flat pool of every StackTraceNode in this thread. */
+    children?: RawStackTraceNode[];
+    times?: number[];
+    /** Indices into `children` for this thread's direct children. */
+    children_refs?: number[];
+}
+
+export interface SamplerData {
+    metadata?: SamplerMetadata;
+    threads?: RawThreadNode[];
+    class_sources?: Record<string, string>;
+    method_sources?: Record<string, string>;
+    line_sources?: Record<string, string>;
+    time_windows?: number[];
+    time_window_statistics?: Record<string, WindowStatistics>;
+}
+
+export interface HeapEntry {
+    order?: number;
+    instances?: number;
+    size?: number;
+    type?: string;
+}
+
+export interface HeapData {
+    metadata?: { generated_time?: number; platform_metadata?: PlatformMetadata };
+    entries?: HeapEntry[];
+}
+
+export type SparkType = 'sampler' | 'heap' | 'health';
+
+/** A node in the rebuilt call tree. */
+export interface Node {
+    className: string;
+    methodName: string;
+    lineNumber: number;
+    parentLineNumber: number;
+    methodDesc: string;
+    times: Float64Array;
+    childrenRefs: number[];
+    selfTimes: Float64Array;
+    parent: number;
+    depth: number;
+}
+
+export interface Thread {
+    name: string;
+    totalByWindow: Float64Array;
+    nodes: Node[];
+    roots: number[];
+}
+
+export interface Frame {
+    key: string;
+    className: string;
+    methodName: string;
+    lines: Set<number>;
+    selfByWindow: Float64Array;
+    selfTotal: number;
+    threads: Set<string>;
+}
+
+export interface Model {
+    /** Sorted window ids. A window id is unixMillis / 60_000 — i.e. unix minutes. */
+    windows: number[];
+    windowCount: number;
+    threads: Thread[];
+    frames: Map<string, Frame>;
+    totalByWindow: Float64Array;
+    total: number;
+    mode: SamplerMode;
+    metadata: SamplerMetadata;
+    windowStats: Record<string, WindowStatistics>;
+    classSources: Record<string, string>;
+}
+
+/**
+ * A codebase we own and can map frames back into. Nothing about this is
+ * MCHub-specific — point it at any repo with any package prefixes.
+ */
+export interface Codebase {
+    name: string;
+    path: string;
+    /** Directories under `path` to scan, each acting as a package root. */
+    sourceRoots: string[];
+    /** Runtime package prefixes that belong to this codebase, e.g. "scripts.". */
+    packages: string[];
+    /**
+     * Prefixes to NOT claim, even when they match `packages`. For monorepos that
+     * shade or vendor third-party code under their own namespace — e.g.
+     * relocated libraries under `com.zedarmc.balance.deps.` sit inside the owned
+     * `com.zedarmc.` root but are not code you'd optimise. A more specific
+     * exclude wins over a broader include.
+     */
+    exclude?: string[];
+    extensions: string[];
+}
+
+export interface Config {
+    codebases: Codebase[];
+    /**
+     * Which rule packs to apply. "auto" enables a pack when the profile shows
+     * evidence for it (groovy frames present, minecraft frames present, ...).
+     */
+    rulePacks?: 'auto' | string[];
+    /** Extra rule files to load, as paths relative to the config. */
+    extraRules?: string[];
+}

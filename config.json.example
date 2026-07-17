@@ -1,0 +1,45 @@
+{
+  "_help": [
+    "Copy this file to config.json (which is gitignored) and point it at YOUR repos.",
+    "Each entry in 'codebases' is one project the tool can map stack frames back to.",
+    "Keys starting with _ are ignored — they're just documentation.",
+    "",
+    "  name         label shown in output and in repo-relative paths",
+    "  path         absolute path to the repo root on your machine",
+    "  sourceRoots  dirs under 'path' to scan, each treated as a package root.",
+    "               Use ['.'] to recurse the whole repo (works for multi-module",
+    "               monorepos — build output dirs like target/build/.gradle are skipped).",
+    "  packages     runtime package prefixes that belong to you. A frame whose class",
+    "               starts with one of these is attributed to this codebase and can be",
+    "               blamed + mapped to a file.",
+    "  exclude      (optional) prefixes to NOT claim even though they match 'packages' —",
+    "               for shaded/vendored third-party code sitting inside your namespace,",
+    "               e.g. relocated libraries. A more specific exclude wins over include.",
+    "  extensions   source file extensions to index, e.g. ['.java', '.kt', '.groovy']",
+    "",
+    "Rule packs (jvm/groovy/paper/mchub) auto-detect from what's in the profile,",
+    "so you usually don't set 'rulePacks'. Leave it as 'auto'."
+  ],
+
+  "rulePacks": "auto",
+
+  "codebases": [
+    {
+      "_comment": "A simple single-root plugin.",
+      "name": "myplugin",
+      "path": "/absolute/path/to/MyPlugin",
+      "sourceRoots": ["src/main/java"],
+      "packages": ["com.example.myplugin."],
+      "extensions": [".java", ".kt"]
+    },
+    {
+      "_comment": "A multi-module monorepo that shades third-party libs under its own namespace. sourceRoots ['.'] recurses every module; exclude keeps relocated deps out of 'your code'.",
+      "name": "mymonorepo",
+      "path": "/absolute/path/to/MyMonorepo",
+      "sourceRoots": ["."],
+      "packages": ["com.example.", "net.example."],
+      "exclude": ["com.example.core.libs.", "com.example.balance.deps."],
+      "extensions": [".java", ".kt"]
+    }
+  ]
+}

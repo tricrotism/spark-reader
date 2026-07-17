@@ -1,0 +1,29 @@
+{
+  "name": "spark-reader",
+  "version": "0.1.0",
+  "description": "Decode spark profiler/heap data and map hot frames onto the MCHub codebase.",
+  "type": "module",
+  "bin": {
+    "spark-reader": "src/cli.ts"
+  },
+  "scripts": {
+    "start": "node src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "fixture": "node test/fixture.ts",
+    "test": "node test/fixture.ts && node --test test/verify.ts"
+  },
+  "dependencies": {
+    "protobufjs": "^7.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.1",
+    "typescript": "^5.8.2"
+  },
+  "engines": {
+    "node": ">=23.6"
+  },
+  "license": "MIT",
+  "allowScripts": {
+    "protobufjs@7.6.5": true
+  }
+}

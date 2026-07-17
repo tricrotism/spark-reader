@@ -1,0 +1,8 @@
+node_modules/
+.cache/
+test/*.sparkprofile
+test/*.sparkheap
+*.log
+
+# per-user; copy config.json.example to config.json and set your own repo paths
+config.json
