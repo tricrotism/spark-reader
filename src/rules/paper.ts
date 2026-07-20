@@ -156,8 +156,11 @@ export const PAPER_RULES: Rule[] = [
         title: 'Player looked up by name — potentially a blocking profile fetch',
         tags: ['minecraft', 'paper'],
         trace: /^org\.bukkit\.Bukkit#(getPlayer|getOfflinePlayer)$|^org\.bukkit\.craftbukkit\.CraftServer#(getPlayer|getPlayerExact|getOfflinePlayer)$|^net\.minecraft\.server\.players\.(GameProfileCache|CachedUserNameToIdResolver)#get$|^com\.destroystokyo\.paper\.profile\.PaperGameProfileRepository#findProfilesByNames$|^com\.mojang\.authlib\.yggdrasil\.YggdrasilGameProfileRepository#/,
-        source: /getOfflinePlayer\s*\(|Bukkit\.getPlayer\s*\(/,
-        why: 'On an online-mode server getOfflinePlayer(String) misses the profile cache and makes an HTTP call to Mojang — Paper\'s own source comments it "This is potentially blocking :(". A lock around the cache means you can also stall behind another thread\'s in-flight lookup. getPlayer(String) additionally does prefix matching.',
+        // Only the name-based (String) overloads block — match a string-literal
+        // argument. getOfflinePlayer(uuid) and getOfflinePlayer(uuid).name are the
+        // cache-only overloads and must NOT match (source-scan false positives).
+        source: /\.getOfflinePlayer\s*\(\s*"|\bBukkit\.getPlayer\s*\(\s*"/,
+        why: 'On an online-mode server getOfflinePlayer(String) misses the profile cache and makes an HTTP call to Mojang — Paper\'s own source comments it "This is potentially blocking :(". A lock around the cache means you can also stall behind another thread\'s in-flight lookup. getPlayer(String) additionally does prefix matching. (The UUID overloads getOfflinePlayer(UUID)/getPlayer(UUID) are cache-only and fine.)',
         fix: 'Key everything by UUID and use Bukkit.getPlayer(UUID). For an online player by exact name use getPlayerExact. If a profile really is needed, fetch it off-thread and hand the result back to the owning region thread.',
         guide: 'Paper — profile lookups (GameProfileCache ≤1.21.8, CachedUserNameToIdResolver ≥1.21.9)',
     },

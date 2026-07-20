@@ -41,13 +41,13 @@ async function* walk(dir: string): AsyncGenerator<string> {
     }
 }
 
-interface Found {
+export interface Found {
     file: string;
     /** The source root the file was found under — the package root. */
     root: string;
 }
 
-async function* sourceFiles(config: Config): AsyncGenerator<Found> {
+export async function* sourceFiles(config: Config): AsyncGenerator<Found> {
     for (const cb of config.codebases) {
         const exts = extsOf(cb);
         for (const sr of cb.sourceRoots) {

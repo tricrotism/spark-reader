@@ -172,3 +172,196 @@ test('auto-detects tick threads structurally and by name, excluding idle pools',
     assert.equal(d.byFrame, 1, 'exactly one detected by tick frame');
     assert.equal(d.names.size, 3);
 });
+
+test('folia pack auto-detects on regionised-threading frames and flags port hazards', async () => {
+    const { FOLIA_RULES } = await import('../src/rules/folia.ts');
+    const { detectPacks } = await import('../src/rules/index.ts');
+    const { buildModel } = await import('../src/tree.ts');
+    const byId = new Map(FOLIA_RULES.map((r) => [r.id, r]));
+
+    // BukkitRunnable is fine on Paper but throws on Folia — the rule must catch it
+    assert.ok(byId.get('folia-legacy-scheduler-unsupported')!.source!.test('new BukkitRunnable().runTaskTimer(this, 1L, 1L)'));
+    assert.ok(byId.get('folia-sync-teleport')!.source!.test('p.teleport(loc)'));
+    assert.ok(!byId.get('folia-sync-teleport')!.source!.test('p.teleportAsync(loc)'), 'teleportAsync is the correct call, not flagged');
+    assert.ok(!byId.get('folia-legacy-scheduler-unsupported')!.source!.test('entity.getScheduler().run(plugin, t -> {}, null)'), 'Folia EntityScheduler is fine');
+    assert.ok(byId.get('folia-region-ownership-violation')!.trace!.test('ca.spottedleaf.moonrise.common.util.TickThread#ensureTickThread'));
+
+    // the pack only turns on when io.papermc.paper.threadedregions is present
+    const foliaProfile = {
+        metadata: { platform_metadata: { name: 'Folia' } },
+        time_windows: [1],
+        threads: [
+            {
+                name: 'Folia Region Scheduler Thread #1',
+                times: [100],
+                children_refs: [0],
+                children: [{ class_name: 'io.papermc.paper.threadedregions.TickRegionScheduler$RegionScheduleHandle', method_name: 'runTick', times: [100], children_refs: [] }],
+            },
+        ],
+    } as unknown as SamplerData;
+    assert.ok(detectPacks(buildModel(foliaProfile)).includes('folia'), 'folia pack enabled on threadedregions frames');
+
+    // a plain Paper profile must NOT enable the folia pack (BukkitRunnable is fine there)
+    const paperProfile = {
+        metadata: {},
+        time_windows: [1],
+        threads: [{ name: 'Server thread', times: [100], children_refs: [0], children: [{ class_name: 'net.minecraft.server.level.ServerLevel', method_name: 'tick', times: [100], children_refs: [] }] }],
+    } as unknown as SamplerData;
+    assert.ok(!detectPacks(buildModel(paperProfile)).includes('folia'), 'folia pack stays off on regular Paper');
+});
+
+test('static scan reads the codebase and flags anti-patterns, language-gated', async () => {
+    const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { scanCodebase } = await import('../src/scan.ts');
+    const { resolveRules } = await import('../src/rules/index.ts');
+
+    const dir = await mkdtemp(join(tmpdir(), 'spark-scan-'));
+    try {
+        await mkdir(join(dir, 'src'), { recursive: true });
+        await writeFile(join(dir, 'src', 'A.kt'), 'package d\nfun f(p: List<Player>) {\n  val s = p.toList()\n  runCatching { g() }\n}\n');
+        await writeFile(join(dir, 'src', 'B.groovy'), 'package d\nclass B {\n  void f(l) { l.each { x -> x } }\n}\n');
+
+        const config: Config = { rulePacks: 'auto', codebases: [{ name: 'd', path: dir, sourceRoots: ['src'], packages: ['d.'], extensions: ['.kt', '.groovy'] }] };
+        const report = await scanCodebase(config, resolveRules(['jvm', 'kotlin', 'groovy']), ['jvm', 'kotlin', 'groovy']);
+
+        assert.equal(report.filesScanned, 2);
+        const ids = new Set(report.results.map((r) => r.rule.id));
+        assert.ok(ids.has('kotlin-defensive-copy-hot'), 'flags .toList() in the .kt file');
+        assert.ok(ids.has('kotlin-runcatching-result'), 'flags runCatching in the .kt file');
+        assert.ok(ids.has('groovy-closure-hot-path'), 'flags .each{} in the .groovy file');
+
+        // language gating: the groovy .each{} rule must not have matched the .kt file
+        const groovyRule = report.results.find((r) => r.rule.id === 'groovy-closure-hot-path')!;
+        assert.ok(groovyRule.matches.every((m) => m.repoPath.endsWith('.groovy')), 'groovy rule only matches .groovy files');
+        // and the kotlin rule must not have matched the .groovy file
+        const ktRule = report.results.find((r) => r.rule.id === 'kotlin-defensive-copy-hot')!;
+        assert.ok(ktRule.matches.every((m) => m.repoPath.endsWith('.kt')), 'kotlin rule only matches .kt files');
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});
+
+test('scan suppresses via spark-reader:ignore and respects source precision', async () => {
+    const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { scanCodebase } = await import('../src/scan.ts');
+    const { resolveRules } = await import('../src/rules/index.ts');
+
+    const dir = await mkdtemp(join(tmpdir(), 'spark-sup-'));
+    try {
+        await mkdir(join(dir, 'src'), { recursive: true });
+        await writeFile(
+            join(dir, 'src', 'C.kt'),
+            [
+                'package d',
+                'fun a(uuid: UUID) { val n = Bukkit.getOfflinePlayer(uuid).name }', // safe UUID overload — must NOT flag
+                'fun b() { Bukkit.getOfflinePlayer("Notch") }', // real blocking name lookup — must flag
+                '// spark-reader:ignore player-name-lookup',
+                'fun c() { Bukkit.getOfflinePlayer("Herobrine") }', // silenced by the comment above
+            ].join('\n'),
+        );
+        const config: Config = { rulePacks: 'auto', codebases: [{ name: 'd', path: dir, sourceRoots: ['src'], packages: [], extensions: ['.kt'] }] };
+        const report = await scanCodebase(config, resolveRules(['paper']), ['paper']);
+
+        const pn = report.results.find((r) => r.rule.id === 'player-name-lookup');
+        assert.ok(pn, 'the real blocking lookup is flagged');
+        // exactly one match: line 3 (the "Notch" literal); NOT the uuid overload, NOT the silenced line
+        assert.equal(pn.totalMatches, 1, 'uuid overload and ignored line are both excluded');
+        assert.ok(pn.matches[0]!.text.includes('Notch'));
+        assert.equal(report.suppressed, 1, 'one match silenced by spark-reader:ignore');
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});
+
+test('allocation mode attributes JVM alloc-stub bytes up to the owning method', async () => {
+    const { analyseAllocations } = await import('../src/alloc.ts');
+    const { buildClassifier } = await import('../src/attribute.ts');
+    const { buildModel } = await import('../src/tree.ts');
+
+    // A synthetic ALLOCATION profile: app.Foo#bar -> ArrayList.add -> the JVM
+    // allocation stub, which carries ALL the bytes (that's how alloc profiles
+    // sample). The stub is a child of jdk code which is a child of our method.
+    const raw = {
+        metadata: { sampler_mode: 'ALLOCATION', platform_metadata: { name: 'Test' } },
+        time_windows: [1],
+        time_window_statistics: { '1': { ticks: 10 } },
+        threads: [
+            {
+                name: 'Server thread',
+                times: [1000],
+                children_refs: [0],
+                children: [
+                    { class_name: 'app.Foo', method_name: 'bar', line_number: 42, times: [1000], children_refs: [1] },
+                    { class_name: 'java.util.ArrayList', method_name: 'add', times: [1000], children_refs: [2] },
+                    { class_name: 'libjvm.so', method_name: 'InstanceKlass::allocate_instance', times: [1000], children_refs: [] },
+                ],
+            },
+        ],
+    } as unknown as SamplerData;
+
+    const model = buildModel(raw);
+    assert.equal(model.mode, 'ALLOCATION');
+    const config: Config = { rulePacks: 'auto', codebases: [{ name: 'app', path: '/x', sourceRoots: ['.'], packages: ['app.'], extensions: ['.kt'] }] };
+    const classifier = buildClassifier(config, {});
+    const report = await analyseAllocations(model, config, new Map(), classifier, [], ['jvm'], {});
+
+    assert.equal(report.totalBytes, 1000, 'all sampled bytes counted once');
+    // the 1000 bytes on the JVM stub must roll up to app.Foo#bar, NOT stay on the stub
+    assert.equal(report.sites.length, 1, 'one owned allocation site');
+    const site = report.sites[0]!;
+    assert.equal(site.key, 'app.Foo#bar');
+    assert.equal(site.bytes, 1000);
+    assert.equal(site.bytesPerTick, 100, '1000 bytes / 10 ticks');
+    assert.equal(site.via[0]?.frame, 'java.util.ArrayList.add', 'via = what our method called to allocate');
+    // owner overview attributes it to our codebase, not to native/jdk
+    assert.equal(report.oursShare, 1);
+    assert.equal(report.ownerBytes[0]?.owner, 'app');
+
+    // when NO configured codebase matches, fall back to best-effort: blame the
+    // nearest application frame (here app.Foo, classified 'other') rather than
+    // giving up. Vendored/JDK plumbing is walked through, not blamed.
+    const noMatch: Config = { rulePacks: 'auto', codebases: [{ name: 'zzz', path: '/x', sourceRoots: ['.'], packages: ['zzz.'], extensions: ['.kt'] }] };
+    const be = await analyseAllocations(model, noMatch, new Map(), buildClassifier(noMatch, {}), [], ['jvm'], {});
+    assert.equal(be.attribution, 'best-effort');
+    assert.equal(be.sites[0]?.key, 'app.Foo#bar', 'best-effort blames the app frame, not java.util.ArrayList or the JVM stub');
+    assert.equal(be.sites[0]?.bytes, 1000);
+});
+
+test('kotlin pack fires on real JDK 25 coroutine/reflection frames', async () => {
+    const { KOTLIN_RULES } = await import('../src/rules/kotlin.ts');
+    const byId = new Map(KOTLIN_RULES.map((r) => [r.id, r]));
+    // frames lifted verbatim from a real JDK 25 spark dump (UniverseSpigot
+    // 1.21.11, kotlinx-coroutines), each paired with the rule that must catch it.
+    const expect: Array<[string, string]> = [
+        ['kotlin-runblocking-on-tick', 'kotlinx.coroutines.BuildersKt__Builders_concurrentKt#runBlockingK'],
+        ['kotlin-coroutine-launch-hot', 'kotlinx.coroutines.BuildersKt__Builders_commonKt#launch'],
+        ['kotlin-coroutine-launch-hot', 'kotlinx.coroutines.AbstractCoroutine#start'],
+        ['kotlin-coroutine-context-fold', 'kotlin.coroutines.CombinedContext#fold'],
+        ['kotlin-coroutine-resume-hot', 'kotlin.coroutines.jvm.internal.BaseContinuationImpl#resumeWith'],
+        ['kotlin-flow-collect-hot', 'kotlinx.coroutines.flow.SharedFlowImpl#tryEmit'],
+        ['kotlin-sequence-iteration-hot', 'kotlin.sequences.TransformingSequence$iterator$1#next'],
+        ['kotlin-sequence-terminal-copy', 'kotlin.sequences.SequencesKt___SequencesKt#toList'],
+        ['kotlin-defensive-copy-hot', 'kotlin.collections.CollectionsKt___CollectionsKt#toMutableList'],
+        ['kotlin-reflection-hot', 'kotlin.reflect.jvm.internal.CachesKt#getOrCreateKotlinClass'],
+        ['kotlin-reflection-hot', 'kotlin.reflect.full.KClassifiers#createType'],
+        ['kotlin-lazy-getvalue', 'kotlin.SynchronizedLazyImpl#getValue'],
+        ['kotlin-base64-codec-hot', 'kotlin.io.encoding.Base64#decodeImpl'],
+    ];
+    for (const [id, frame] of expect) {
+        const rule = byId.get(id);
+        assert.ok(rule, `rule ${id} exists`);
+        assert.ok(rule.trace, `rule ${id} has a trace signal`);
+        assert.ok(rule.trace.test(frame), `${id} should match real frame "${frame}"`);
+    }
+
+    // the inline eager operators must NOT be matched (they're never frames) —
+    // guards against the fake-rigor rule the pack deliberately avoids.
+    const noMatch = ['kotlin.collections.CollectionsKt___CollectionsKt#map', 'kotlin.jvm.internal.Intrinsics#checkNotNullParameter'];
+    for (const frame of noMatch) {
+        for (const r of KOTLIN_RULES) {
+            if (r.trace) assert.ok(!r.trace.test(frame), `no rule should match inlined/negligible frame "${frame}" (matched ${r.id})`);
+        }
+    }
+});

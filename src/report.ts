@@ -1,3 +1,4 @@
+import type { AllocReport, AllocSite } from './alloc.ts';
 import type { Analysis, Hotspot } from './analyze.ts';
 import type { Classifier } from './attribute.ts';
 import { byOwner, type HeapReport } from './heap.ts';
@@ -118,8 +119,8 @@ function denominator(analysis: Analysis, autoScoped: boolean): string[] {
             out.push(dim("  time, so this doesn't distort them; narrow with --thread 'Server thread' for one thread."));
         } else {
             out.push(dim(`  ${(waitShare * 100).toFixed(1)}% parked is normal for a wall-clock profile of ${analysis.threadCount} threads —`));
-            out.push(dim('  most of them have nothing to do. The default auto-scopes to tick threads; you'));
-            out.push(dim("  ran --all-threads. Drop it, or use --thread to pick the threads you care about."));
+            out.push(dim('  most of them have nothing to do. Percentages below are over active time so this'));
+            out.push(dim("  doesn't distort them; use --tick-threads or --thread to narrow the frame list."));
         }
     }
     return out;
@@ -285,6 +286,141 @@ export function renderSampler(
         }
     }
 
+    return out.join('\n');
+}
+
+/** One method's allocation row, with the library call it allocates through and any rules. */
+function allocSite(s: AllocSite, i: number, totalBytes: number): string[] {
+    const out: string[] = [];
+    const share = totalBytes > 0 ? s.bytes / totalBytes : 0;
+    const title = `${s.title}${s.blame.viaClosure ? dim(' (in a closure)') : ''}`;
+    out.push(`${bold(`${String(i + 1).padStart(2)}. ${title}`)}  ${bold(bytes(s.bytes))} ${dim(`(${pct(share)} of allocation)`)}`);
+
+    if (s.repoPath) out.push(`    ${cyan(`${s.repoPath}:${s.location?.line ?? '?'}`)}`);
+    else out.push(dim(`    ${s.blame.owner} · (no source file indexed for ${s.blame.className})`));
+
+    if (s.bytesPerTick !== null) out.push(`    ${bold(`${bytes(s.bytesPerTick)}/tick`)}`);
+
+    const via = s.via.filter((v) => v.frame !== s.title);
+    if (via.length) {
+        const shown = via.slice(0, 3).map((v) => `${v.frame} ${bytes(v.bytes)}`);
+        out.push(dim(`    allocates via: ${shown.join(' · ')}${via.length > 3 ? ` · +${via.length - 3} more` : ''}`));
+    }
+    out.push(dim(`    thread: ${s.threads.slice(0, 2).join(', ')}${s.threads.length > 2 ? ` +${s.threads.length - 2}` : ''}`));
+
+    for (const f of s.findings) {
+        const tag = f.confidence === 'high' ? red('●') : yellow('○');
+        out.push('');
+        out.push(`    ${tag} ${bold(f.rule.title)}  ${dim(f.rule.tags.join('/'))}`);
+        out.push(`      ${dim('why ')} ${f.rule.why}`);
+        out.push(`      ${dim('fix ')} ${f.rule.fix}`);
+        out.push(`      ${dim('per ')} ${dim(f.rule.guide)}`);
+        if (f.traceFrame) out.push(`      ${dim('trace')} ${dim(f.traceFrame)}`);
+    }
+    if (!s.findings.length) out.push(dim('    no catalogued allocation anti-pattern matched — may be genuinely necessary allocation'));
+    return out;
+}
+
+export function renderAllocation(report: AllocReport, classifier: Classifier, opts: { stacks?: boolean } = {}): string {
+    const out: string[] = [];
+    const push = (lines: string[]) => out.push(...lines, '');
+    const md = report.metadata;
+    const pm = md.platform_metadata;
+
+    push([
+        bold(`${pm?.brand ?? pm?.name ?? 'unknown platform'} ${pm?.version ?? ''}${pm?.minecraft_version ? ` (MC ${pm.minecraft_version})` : ''}`.trim()),
+        dim(`allocation profile · ${report.windowCount} window(s) · ${report.threadCount} threads · ${md.sampler_engine ?? 'JAVA'} engine`),
+        dim(`rule packs: ${report.packs.join(', ')} (${report.ruleCount} rules)`),
+    ]);
+
+    push([
+        bold('How much is being allocated'),
+        `  total sampled   ${bold(bytes(report.totalBytes))}${report.bytesPerTick !== null ? dim(` over ${report.ticks?.toLocaleString()} ticks`) : ''}`,
+        ...(report.bytesPerTick !== null ? [`  ${bold('per tick')}        ${bold(bytes(report.bytesPerTick))} ${dim('— allocation rate is GC pressure; lower it and GC pauses shrink')}`] : []),
+        dim('  Bytes here are objects allocated, not live heap. Allocation rate drives young-gen'),
+        dim('  GC frequency — the cure for GC pauses is almost always allocating less, not tuning.'),
+    ]);
+
+    const ownerLines = [bold('Where the allocation originates')];
+    for (const { owner, bytes: b, share } of report.ownerBytes.slice(0, 10)) {
+        if (share < 0.005) continue;
+        const bar = '█'.repeat(Math.max(1, Math.round(share * 40)));
+        const tint = classifier.isOurs(owner) ? cyan : dim;
+        ownerLines.push(`  ${owner.padEnd(18)} ${pct(share).padStart(9)}  ${bytes(b).padStart(9)}  ${tint(bar)}`);
+    }
+    ownerLines.push('');
+    ownerLines.push(
+        report.oursShare < 0.02
+            ? dim(`  ${pct(report.oursShare)} of allocation is in code you own — most of it is platform, plugins or JDK`)
+            : `  ${bold(pct(report.oursShare))} of allocation is in code you own`,
+    );
+    push(ownerLines);
+
+    if (report.sites.length && report.attribution === 'owned') {
+        push([
+            bold(`Your allocation hotspots — methods ranked by bytes allocated (${report.sites.length})`),
+            dim('Each byte is attributed to the nearest method you own on its own call stack, so'),
+            dim('the JVM allocation stubs roll up into the code that drove them.'),
+        ]);
+        report.sites.forEach((s, i) => push(allocSite(s, i, report.totalBytes)));
+    } else if (report.sites.length) {
+        push([
+            bold(`Top allocators — best effort (${report.sites.length})`),
+            yellow('No configured codebase matched this profile, so these are the nearest application'),
+            dim('or library method on each allocation stack — plugins and platform code you did not'),
+            dim('configure. Point config.json at the relevant repo to blame your own methods precisely.'),
+        ]);
+        report.sites.forEach((s, i) => push(allocSite(s, i, report.totalBytes)));
+    } else {
+        push([bold('Allocation hotspots'), dim('no application frame found on any allocation stack — it is all JVM/JDK plumbing')]);
+    }
+
+    if (opts.stacks) {
+        push([bold('Stacks'), dim('Biggest-allocating stack per hotspot, innermost first.')]);
+        for (const s of report.sites) {
+            out.push(bold(s.title));
+            for (const line of s.stack) out.push(dim(`    ${line}`));
+            out.push('');
+        }
+    }
+
+    return out.join('\n');
+}
+
+export function renderScan(report: import('./scan.ts').ScanReport): string {
+    const out: string[] = [];
+    const push = (lines: string[]) => out.push(...lines, '');
+
+    push([
+        bold('Static source scan'),
+        dim(`read ${report.filesScanned} files across ${report.codebases.join(', ') || '(no codebases)'} · ${report.ruleCount} rules with source patterns · packs: ${report.packs.join(', ')}`),
+        yellow('These are places a catalogued anti-pattern appears in the code — not proof any is'),
+        dim('hot. Cross-reference the top ones against a profile; a match in cold code is fine.'),
+    ]);
+
+    if (!report.filesScanned) {
+        push([red('No source files read — check "path" / "sourceRoots" / "extensions" in your config.json.')]);
+        return out.join('\n');
+    }
+    if (!report.results.length) {
+        push([bold('Clean'), dim('no catalogued source pattern matched. Either the codebase is tidy or the packs need widening.')]);
+        return out.join('\n');
+    }
+
+    for (const r of report.results) {
+        const tags = dim(r.rule.tags.join('/'));
+        const more = r.totalMatches > r.matches.length ? dim(` (showing ${r.matches.length} of ${r.totalMatches})`) : '';
+        push([
+            `${yellow('○')} ${bold(r.rule.title)}  ${tags}  ${bold(`${r.totalMatches}`)} ${dim(`match${r.totalMatches === 1 ? '' : 'es'} in ${r.fileCount} file${r.fileCount === 1 ? '' : 's'}`)}${more}`,
+            `    ${dim('why ')} ${r.rule.why}`,
+            `    ${dim('fix ')} ${r.rule.fix}`,
+            ...r.matches.map((m) => `    ${cyan(`${m.repoPath}:${m.line}`)}  ${dim(m.text.length > 100 ? `${m.text.slice(0, 100)}…` : m.text)}`),
+        ]);
+    }
+
+    const total = report.results.reduce((a, r) => a + r.totalMatches, 0);
+    const supNote = report.suppressed ? ` · ${report.suppressed} silenced by spark-reader:ignore` : '';
+    push([dim(`${total} total matches across ${report.results.length} rules${supNote}. Run a profile to see which of these actually ran hot.`)]);
     return out.join('\n');
 }
 

@@ -1,8 +1,10 @@
 import type { Model, Node } from '../types.ts';
 import { SOURCE_LINE_COMMENT } from './shared.ts';
 import { JVM_RULES } from './jvm.ts';
+import { KOTLIN_RULES } from './kotlin.ts';
 import { GROOVY_RULES } from './groovy.ts';
 import { PAPER_RULES } from './paper.ts';
+import { FOLIA_RULES } from './folia.ts';
 import { MCHUB_RULES } from './mchub.ts';
 
 export type { Rule } from './shared.ts';
@@ -19,23 +21,30 @@ import type { Rule } from './shared.ts';
  */
 export const PACKS: Record<string, Rule[]> = {
     jvm: JVM_RULES,
+    kotlin: KOTLIN_RULES,
     groovy: GROOVY_RULES,
     paper: PAPER_RULES,
+    folia: FOLIA_RULES,
     mchub: MCHUB_RULES,
 };
 
 /** Order matters — later packs override earlier ones by rule id. */
-const PACK_ORDER = ['jvm', 'groovy', 'paper', 'mchub'];
+const PACK_ORDER = ['jvm', 'kotlin', 'groovy', 'paper', 'folia', 'mchub'];
 
 /**
  * Decide which packs apply by looking at what is actually in the profile,
  * so this works on a vanilla server, a Paper server with no Groovy, or MCHub.
  */
 export function detectPacks(model: Model): string[] {
-    const evidence = { groovy: false, paper: false, mchub: false };
+    const evidence = { kotlin: false, groovy: false, paper: false, folia: false, mchub: false };
 
     for (const frame of model.frames.values()) {
         const c = frame.className;
+        // Kotlin stdlib / coroutines frames prove Kotlin is running — the user's
+        // own Kotlin classes carry their package prefix, not `kotlin.`.
+        if (!evidence.kotlin && (c.startsWith('kotlin.') || c.startsWith('kotlinx.'))) {
+            evidence.kotlin = true;
+        }
         if (!evidence.groovy && (c.startsWith('org.codehaus.groovy.') || c.startsWith('groovy.'))) {
             evidence.groovy = true;
         }
@@ -45,12 +54,23 @@ export function detectPacks(model: Model): string[] {
         ) {
             evidence.paper = true;
         }
+        // Folia's regionised threading package is Folia-only — not in regular Paper
+        if (!evidence.folia && c.startsWith('io.papermc.paper.threadedregions.')) {
+            evidence.folia = true;
+        }
         if (!evidence.mchub && (c.startsWith('scripts.') || c.startsWith('com.ngxdev.'))) {
             evidence.mchub = true;
         }
     }
 
-    return ['jvm', ...(evidence.groovy ? ['groovy'] : []), ...(evidence.paper ? ['paper'] : []), ...(evidence.mchub ? ['mchub'] : [])];
+    return [
+        'jvm',
+        ...(evidence.kotlin ? ['kotlin'] : []),
+        ...(evidence.groovy ? ['groovy'] : []),
+        ...(evidence.paper ? ['paper'] : []),
+        ...(evidence.folia ? ['folia'] : []),
+        ...(evidence.mchub ? ['mchub'] : []),
+    ];
 }
 
 export function resolveRules(packs: string[]): Rule[] {

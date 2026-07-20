@@ -2,15 +2,17 @@
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { dirname, join, resolve as resolvePath } from 'node:path';
+import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 
 import { analyse, type Hotspot } from './analyze.ts';
+import { analyseAllocations } from './alloc.ts';
 import { buildClassifier } from './attribute.ts';
 import { decode } from './decode.ts';
 import { load } from './fetch.ts';
 import { analyseHeap } from './heap.ts';
-import { renderHeap, renderSampler } from './report.ts';
-import { PACKS } from './rules/index.ts';
+import { renderAllocation, renderHeap, renderSampler, renderScan } from './report.ts';
+import { detectPacks, PACKS, resolveRules } from './rules/index.ts';
+import { scanCodebase } from './scan.ts';
 import { loadIndex } from './source.ts';
 import { detectTickThreads, describeDetection } from './threads.ts';
 import { buildModel } from './tree.ts';
@@ -26,19 +28,29 @@ spark-reader — decode spark data and map it onto your codebase
   <code|url|file>   a spark code (abc123def), a spark.lucko.me or bytebin URL,
                     or a path to a downloaded profile / heap dump
 
+Defaults are broad: all threads, all frames, and the full micro worklist are
+on unless you narrow them. Percentages stay over ACTIVE time (parked threads
+excluded), so a wide thread scope doesn't distort them.
+
 Options:
-  --thread <regex>  only analyse threads whose name matches — overrides the
-                    auto-detected tick-thread scope.
+  --thread <regex>  only analyse threads whose name matches
                     e.g. --thread 'Server thread|Region|Async World'
-  --all-threads     analyse every sampled thread, including parked ones. Off by
-                    default: the tool auto-scopes to the server's tick threads
-                    so real work isn't divided by a mostly-idle denominator.
-  --micro           list EVERY method you own, no noise floor — the
-                    micro-optimisation worklist
+  --tick-threads    auto-scope to the server's tick threads only, so the frame
+                    list isn't diluted by async/netty/plugin pools.
+  --all-threads     analyse every sampled thread (default on).
+  --no-micro        hide the per-method micro-optimisation worklist.
+  --micro           list EVERY method you own, no noise floor (default on).
+  --ours            only frames attributable to your code.
+  --all             include frames not attributable to your code (default on).
   --limit <n>       hotspots per section                     (default 12)
   --bad <n>         how many windows count as "the bad ones"
-  --all             include frames not attributable to your code
   --rules <packs>   comma-separated: ${Object.keys(PACKS).join(',')}  (default: auto-detect)
+  --scan            skip the profile entirely and STATICALLY scan source for every
+                    catalogued anti-pattern (source patterns). ○-confidence —
+                    locations, not proof of hotness; cross-check against a profile.
+                      node src/cli.ts scan               scan config.json codebases
+                      node src/cli.ts scan ./src         scan one directory, no config
+                      node src/cli.ts scan ./src --rules kotlin,folia   specific packs
   --stacks          print full stacks for each regression
   --json            emit the analysis as JSON
   --config <path>   codebase config. Resolution order: --config, then
@@ -48,9 +60,9 @@ Options:
   --help
 
 Examples:
-  node src/cli.ts LeBHWb63vo --thread 'Server thread'
-  node src/cli.ts LeBHWb63vo --micro --thread 'Region|Server thread'
-  node src/cli.ts ./dump.sparkprofile --rules jvm,paper --all
+  node src/cli.ts LeBHWb63vo --tick-threads --thread 'Server thread'
+  node src/cli.ts LeBHWb63vo --ours --tick-threads
+  node src/cli.ts ./dump.sparkprofile --rules jvm,paper --no-micro
 `;
 
 async function loadConfig(path: string): Promise<Config> {
@@ -118,12 +130,16 @@ async function main(): Promise<void> {
         allowPositionals: true,
         options: {
             thread: { type: 'string' },
-            'all-threads': { type: 'boolean', default: false },
-            micro: { type: 'boolean', default: false },
+            'all-threads': { type: 'boolean', default: true },
+            'tick-threads': { type: 'boolean', default: false },
+            micro: { type: 'boolean', default: true },
+            'no-micro': { type: 'boolean', default: false },
             limit: { type: 'string' },
             bad: { type: 'string' },
-            all: { type: 'boolean', default: false },
+            all: { type: 'boolean', default: true },
+            ours: { type: 'boolean', default: false },
             rules: { type: 'string' },
+            scan: { type: 'boolean', default: false },
             stacks: { type: 'boolean', default: false },
             json: { type: 'boolean', default: false },
             config: { type: 'string' },
@@ -132,10 +148,68 @@ async function main(): Promise<void> {
         },
     });
 
-    const target = positionals[0];
-    if (values.help || !target) {
+    // `scan` reads the codebase directly and needs no profile. Two forms:
+    //   cli.ts scan                 — scan the codebases in config.json
+    //   cli.ts scan <dir>           — scan an ad-hoc directory, no config needed
+    // (`--scan <dir>` works too). An explicit dir wins over config.json.
+    const doScan = values.scan || positionals[0] === 'scan';
+    const scanPath = positionals[0] === 'scan' ? positionals[1] : values.scan ? positionals[0] : undefined;
+    const target = doScan ? undefined : positionals[0];
+    if (values.help || (!target && !doScan)) {
         process.stdout.write(`${USAGE}\n`);
-        process.exit(target ? 0 : 1);
+        process.exit(target || doScan ? 0 : 1);
+    }
+
+    if (doScan) {
+        // an explicit directory synthesises a one-file-set codebase so you can
+        // point scan at anything without writing a config.json first
+        let config: Config;
+        if (scanPath) {
+            const abs = resolvePath(scanPath);
+            config = {
+                rulePacks: 'auto',
+                codebases: [{ name: basename(abs) || 'scan', path: abs, sourceRoots: ['.'], packages: [], extensions: ['.java', '.kt', '.kts', '.groovy'] }],
+            };
+            process.stderr.write(`· scanning ${abs}\n`);
+        } else {
+            const configPath = resolveConfigPath(values.config);
+            config = await loadConfig(configPath);
+            process.stderr.write(`· config ${configPath} · scanning source\n`);
+        }
+        const packs = values.rules ? values.rules.split(',').map((s) => s.trim()) : Object.keys(PACKS);
+        const report = await scanCodebase(config, resolveRules(packs), packs, values.limit ? { limitPerRule: Number(values.limit) } : {});
+        if (values.json) {
+            process.stdout.write(
+                `${JSON.stringify(
+                    {
+                        filesScanned: report.filesScanned,
+                        codebases: report.codebases,
+                        packs: report.packs,
+                        suppressed: report.suppressed,
+                        results: report.results.map((r) => ({
+                            id: r.rule.id,
+                            title: r.rule.title,
+                            tags: r.rule.tags,
+                            why: r.rule.why,
+                            fix: r.rule.fix,
+                            totalMatches: r.totalMatches,
+                            fileCount: r.fileCount,
+                            matches: r.matches,
+                        })),
+                    },
+                    null,
+                    2,
+                )}\n`,
+            );
+        } else {
+            process.stdout.write(`${renderScan(report)}\n`);
+        }
+        return;
+    }
+
+    if (!target) {
+        process.stdout.write(`${USAGE}\n`);
+        process.exit(1);
     }
 
     const configPath = resolveConfigPath(values.config);
@@ -178,16 +252,14 @@ async function main(): Promise<void> {
         }
         threadFilter = (n) => re.test(n);
         scope = `--thread '${values.thread}'`;
-    } else if (values['all-threads']) {
-        scope = `all ${allThreads.length} threads`;
-    } else {
-        // default: auto-detect the tick threads so real work isn't divided by
-        // a mostly-idle 200-thread denominator
+    } else if (values['tick-threads']) {
+        // opt back into the old default: auto-detect the tick threads so real
+        // work isn't divided by a mostly-idle 200-thread denominator
         const detected = detectTickThreads(allThreads);
         if (detected.names.size && detected.names.size < allThreads.length) {
             threadFilter = (n) => detected.names.has(n);
             autoScoped = true;
-            scope = `auto-scoped to ${detected.names.size} tick thread(s) (${describeDetection(detected)}) — --all-threads to override`;
+            scope = `auto-scoped to ${detected.names.size} tick thread(s) (${describeDetection(detected)})`;
             process.stderr.write(`· ${scope}\n`);
         } else if (detected.names.size >= allThreads.length && allThreads.length > 0) {
             // every sampled thread is already a tick thread — nothing to scope
@@ -197,6 +269,11 @@ async function main(): Promise<void> {
             // profile. Analyse everything rather than silently showing nothing.
             scope = `all ${allThreads.length} threads (no tick threads recognised — unusual platform?)`;
         }
+    } else {
+        // default: every sampled thread. Percentages are still over ACTIVE time
+        // (parked threads excluded from the denominator), so the mostly-idle
+        // pool doesn't distort them — use --tick-threads to narrow the frames.
+        scope = `all ${allThreads.length} threads — --tick-threads to auto-scope`;
     }
 
     const model = buildModel(decoded.data, threadFilter ? { threadFilter } : {});
@@ -210,13 +287,40 @@ async function main(): Promise<void> {
         process.stderr.write('! no time windows in this profile — window comparison unavailable\n');
     }
 
+    // --all / --micro default on; --ours / --no-micro opt back out.
+    const onlyOurs = values.ours;
+    const micro = values.micro && !values['no-micro'];
+
     const classifier = buildClassifier(config, model.classSources);
+
+    // Allocation profiles are a different question ("what allocates", in bytes)
+    // and need per-node attribution, not the execution self-time model.
+    if (model.mode === 'ALLOCATION') {
+        const packs = values.rules
+            ? values.rules.split(',').map((s) => s.trim())
+            : config.rulePacks === 'auto' || !config.rulePacks
+              ? detectPacks(model)
+              : config.rulePacks;
+        // Drop the native GC/JIT rules in allocation mode: every alloc stack ends
+        // at InstanceKlass::allocate_instance, so gc-pressure would fire on every
+        // single site and say nothing. The source-level allocation rules (boxing,
+        // GString, defensive copies, MiniMessage, …) are the ones that matter here.
+        const allocRules = resolveRules(packs).filter((r) => !r.tags.includes('gc') && !r.tags.includes('jit'));
+        const alloc = await analyseAllocations(model, config, index, classifier, allocRules, packs, {
+            limit: values.limit ? Number(values.limit) : 25,
+        });
+        process.stdout.write(
+            values.json ? `${JSON.stringify({ code: loaded.code, scope, ...alloc }, null, 2)}\n` : `${renderAllocation(alloc, classifier, { stacks: values.stacks })}\n`,
+        );
+        return;
+    }
+
     const analysis = await analyse(model, config, index, {
         limit: values.limit ? Number(values.limit) : 12,
         ...(values.bad ? { badCount: Number(values.bad) } : {}),
         ...(values.rules ? { packs: values.rules.split(',').map((s) => s.trim()) } : {}),
-        onlyOurs: !values.all,
-        micro: values.micro,
+        onlyOurs,
+        micro,
     });
 
     if (values.json) {
@@ -243,7 +347,7 @@ async function main(): Promise<void> {
                     ownerShares: analysis.ownerShares,
                     regressions: analysis.regressions.map(serialise),
                     hot: analysis.hot.map(serialise),
-                    ...(values.micro ? { ours: analysis.ours.map(serialise) } : {}),
+                    ...(micro ? { ours: analysis.ours.map(serialise) } : {}),
                 },
                 null,
                 2,
@@ -253,7 +357,7 @@ async function main(): Promise<void> {
     }
 
     process.stdout.write(
-        `${renderSampler(analysis, classifier, { stacks: values.stacks, micro: values.micro, scope, autoScoped })}\n`,
+        `${renderSampler(analysis, classifier, { stacks: values.stacks, micro, scope, autoScoped })}\n`,
     );
 }
 

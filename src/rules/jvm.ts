@@ -88,30 +88,45 @@ export const JVM_RULES: Rule[] = [
         id: 'gc-pressure',
         title: 'G1 GC pressure — allocation rate or write barriers',
         tags: ['jvm', 'gc'],
-        // symbols grepped against openjdk/jdk21u. SafepointSynchronize::do_call_back
-        // and Monitor::lock do NOT exist in 21 — deliberately not matched.
-        trace: /^libjvm\.so#(G1(CardSet|ParScanThreadState|RemSet|CollectedHeap|BarrierSet|BarrierSetRuntime|YoungCollector|CMTask)::|MemAllocator::allocate|InstanceKlass::allocate_instance|OptoRuntime::new_instance_C|Runtime1::new_instance)/,
-        why: 'These are G1 internals: card-set / remembered-set work and copy_to_survivor_space mean objects are surviving young collections, and cross-region reference writes are flooding the dirty-card queue. Allocation slow-path frames (MemAllocator::allocate) mean the TLAB is being exhausted — you are allocating faster than G1 can keep up.',
+        // Symbols verified against openjdk/jdk21u AND jdk-25+36 (unchanged across
+        // 21→26). The frame SHAPES were then checked against a real JDK 25 dump:
+        // modern G1's write barrier samples as AccessInternal::PostRuntimeDispatch<
+        // G1BarrierSet::AccessBarrier<…>>::oop_access_barrier, not bare
+        // G1BarrierSet::, so that form is matched explicitly. MemAllocator's TLAB
+        // slow path is mem_allocate(_inside_tlab_slow); array allocation adds
+        // ObjArray/TypeArrayKlass::allocate. (SafepointSynchronize::do_call_back
+        // and Monitor::lock still do NOT exist — deliberately not matched.)
+        trace: /^libjvm\.so#(G1(CardSet|ParScanThreadState|RemSet|CollectedHeap|BarrierSet|BarrierSetRuntime|YoungCollector|CMTask|AllocRegion|DirtyCardQueueSet)::|AccessInternal::PostRuntimeDispatch<G1BarrierSet|MemAllocator::(mem_)?allocate|InstanceKlass::allocate_(instance|objArray)|(ObjArray|TypeArray)Klass::allocate|ObjArrayAllocator::initialize|OptoRuntime::new_instance_C|Runtime1::new_instance)/,
+        why: 'These are G1 internals: card-set / remembered-set work and copy_to_survivor_space mean objects are surviving young collections, and cross-region reference writes (the oop_access_barrier / dirty-card-queue frames) are flooding the write barrier. Allocation slow-path frames (MemAllocator::mem_allocate, the *Klass::allocate array paths) mean the TLAB is being exhausted — you are allocating faster than G1 can keep up.',
         fix: "Attack the allocation source rather than tuning flags first — the surrounding stack shows who is allocating. If tuning is needed, Aikar's flags with a large -XX:G1NewSizePercent are the standard baseline. Note: these are libjvm.so frames and only resolve on JDKs shipping debug symbols (Corretto/Liberica/Zulu do; stock Temurin ships a stripped libjvm and collapses them to raw addresses).",
-        guide: 'JVM — G1GC (OpenJDK 21)',
+        guide: 'JVM — G1GC (OpenJDK 21–26)',
     },
     {
         id: 'jit-churn',
         title: 'JIT compilation or class loading hot — likely warmup, not steady state',
         tags: ['jvm', 'jit'],
-        trace: /^libjvm\.so#(Compile::|C2Compiler::compile_method|Compiler::compile_method|CompileBroker::|PhaseIdealLoop::|PhaseChaitin::Register_Allocate|Matcher::match|SystemDictionary::|ClassFileParser::parse_stream)|^(java\.lang\.ClassLoader|jdk\.internal\.loader\.BuiltinClassLoader|java\.net\.URLClassLoader)#(loadClass|loadClassOrNull|findClass)$/,
-        why: 'C2 compilation runs on background compiler threads, and class loading resolves and parses bytecode under a lock. Both are expected immediately after startup or a plugin/script reload — the JVM warming up, not your workload.',
-        fix: 'If the profile covers startup, ignore it and re-profile once warm. If it is sustained on a long-running server, something is generating or repeatedly loading classes at runtime — look for script reloads, dynamic proxies, or a classloader leak.',
-        guide: 'JVM — JIT / classloading (OpenJDK 21)',
+        // C2 (Compile/C2Compiler/Phase*), C1 (Compiler/Compilation), the shared
+        // CompileBroker, and JVMCI/Graal (JVMCICompiler/JVMCIRuntime/JVMCIEnv/
+        // CompilerToVM). A real JDK 25 dump showed this server on Graal with C1,
+        // where the C2-only symbols never appear — verified vs jdk-25+36.
+        // libjvmcicompiler.so is the whole GraalVM compiler shipped as a Substrate
+        // native image — ANY frame in it is compile activity, so match it broadly.
+        trace: /^libjvm\.so#(Compile::|Compilation::|C2Compiler::compile_method|Compiler::compile_method|CompileBroker::|JVMCICompiler::|JVMCIRuntime::compile_method|JVMCIEnv::call_HotSpotJVMCIRuntime_compileMethod|CompilerToVM::|PhaseIdealLoop::|PhaseChaitin::Register_Allocate|Matcher::match|SystemDictionary::|ClassFileParser::parse_stream)|^libjvmcicompiler\.so#|^(java\.lang\.ClassLoader|jdk\.internal\.loader\.BuiltinClassLoader|java\.net\.URLClassLoader)#(loadClass|loadClassOrNull|findClass)$/,
+        why: 'JIT compilation (C2, C1, or JVMCI/Graal) runs on background compiler threads, and class loading resolves and parses bytecode under a lock. Both are expected immediately after startup or a plugin/script reload — the JVM warming up, not your workload.',
+        fix: 'If the profile covers startup, ignore it and re-profile once warm. If it is sustained on a long-running server, something is generating or repeatedly loading classes at runtime — look for script reloads, dynamic proxies, or a classloader leak. (On a Graal/JVMCI JIT the compiler itself can also allocate in a separate libjvmcicompiler.so.)',
+        guide: 'JVM — JIT / classloading (OpenJDK 21–26, incl. JVMCI/Graal)',
     },
     {
         id: 'lock-contention',
         title: 'Lock contention / thread parked where it should be working',
         tags: ['jvm'],
-        trace: /^libjvm\.so#(ObjectMonitor::(enter|EnterI)|Mutex::lock_contended|PlatformEvent::park|Parker::park|Unsafe_Park)|^java\.util\.concurrent\.locks\.AbstractQueuedSynchronizer\$ConditionObject#await$/,
-        why: 'ObjectMonitor::EnterI is the inflated-monitor slow path — a synchronized block that is genuinely contended, not merely present. On a tick/region thread this is time spent waiting rather than working, and a lock shared across regions serialises regions that should run in parallel.',
+        // JDK 24 (JEP 491) renamed the contended slow path EnterI → enter_internal
+        // (and added enter_with_contention_mark); both are matched here, and EnterI
+        // is kept for JDK 21–23. Verified vs jdk-25+36 and seen in a real JDK 25 dump.
+        trace: /^libjvm\.so#(ObjectMonitor::(enter|EnterI|enter_internal|enter_with_contention_mark)|Mutex::lock_contended|PlatformEvent::park|Parker::park|Unsafe_Park)|^java\.util\.concurrent\.locks\.AbstractQueuedSynchronizer\$ConditionObject#await$/,
+        why: 'ObjectMonitor::enter_internal (EnterI before JDK 24) is the inflated-monitor slow path — a synchronized block that is genuinely contended, not merely present. On a tick/region thread this is time spent waiting rather than working, and a lock shared across regions serialises regions that should run in parallel.',
         fix: 'Find the shared mutable state above this frame and scope it per-region, or replace it with a concurrent structure suited to the access pattern. Read this rule carefully: parked worker and scheduler threads are idle, not contended — only trust it on a thread that should be doing work.',
-        guide: 'JVM — lock contention (OpenJDK 21)',
+        guide: 'JVM — lock contention (OpenJDK 21–26; EnterI renamed enter_internal in JDK 24)',
     },
     {
         id: 'string-concat-hot',
@@ -153,5 +168,147 @@ export const JVM_RULES: Rule[] = [
         why: 'Each enhanced-for over a collection allocates an Iterator. Usually free thanks to escape analysis — but when it shows up hot, escape analysis did not fire.',
         fix: 'Index directly with get(i) on a RandomAccess list, or hoist the iteration out entirely. Only worth doing where the profile actually shows it.',
         guide: 'JVM — iteration',
+    },
+
+    // ---- JDK hot-path costs (frames verified vs OpenJDK 21; the public-API
+    // frames below are stable through JDK 25/26 — see per-rule notes for the
+    // few internal leaf frames that may drift on newer JDKs) ----
+    {
+        id: 'temporal-format-hot',
+        title: 'Date/time formatting on a hot path',
+        tags: ['jvm'],
+        trace: /^java\.time\.format\.DateTimeFormatter#format(To)?$|^java\.time\.format\.DateTimeFormatterBuilder\$CompositePrinterParser#format$|^java\.text\.(DateFormat|SimpleDateFormat)#format$|^java\.text\.SimpleDateFormat#(subFormat|parse|subParse)$/,
+        source: /new SimpleDateFormat|DateTimeFormatter|\.ofPattern\s*\(/,
+        why: 'DateTimeFormatter.format allocates a StringBuilder and a DateTimePrintContext and walks a CompositePrinterParser chain every call. SimpleDateFormat is worse: it is not thread-safe — a shared instance corrupts output under concurrency — and re-derives calendar fields and locale symbols on each format/parse. Per-tick timestamps (logs, scoreboards, packet stamps) pay it repeatedly.',
+        fix: 'Cache one DateTimeFormatter (immutable, thread-safe) as static final and format only when the displayed value changes. If you only need epoch millis, skip formatting. Never share a SimpleDateFormat across threads — migrate to java.time.',
+        guide: 'JVM — java.time / SimpleDateFormat',
+    },
+    {
+        id: 'atomic-contention',
+        title: 'Contended atomic that should be a LongAdder',
+        tags: ['jvm'],
+        // jdk.internal.misc.Unsafe#getAndAddLong is stable on 25/26 — the
+        // JEP-471 deprecation-for-removal targets public sun.misc.Unsafe, not this.
+        trace: /^jdk\.internal\.misc\.Unsafe#getAndAddLong$|^java\.util\.concurrent\.atomic\.Striped64#longAccumulate$/,
+        source: /new Atomic(Long|Integer)|\.(incrementAndGet|getAndIncrement|getAndAdd|addAndGet)\s*\(/,
+        why: 'AtomicLong.getAndIncrement/getAndAdd bottom out in Unsafe.getAndAddLong, a compare-and-set spin on one shared cache line. Under multi-thread contention the CAS keeps failing and the loop burns CPU. A hot Striped64.longAccumulate means even a LongAdder is contending its cells.',
+        fix: 'For a summed counter read infrequently, use LongAdder/LongAccumulator (per-thread cells, no shared CAS). Keep AtomicLong only where every update needs the exact current value. If longAccumulate is hot, the real fix is usually reducing update frequency.',
+        guide: 'JVM — atomic contention (Unsafe#getAndAddLong / Striped64)',
+    },
+    {
+        id: 'shared-random-contention',
+        title: 'Shared java.util.Random / Math.random() under contention',
+        tags: ['jvm'],
+        trace: /^java\.util\.Random#next$/,
+        source: /new Random\s*\(|Math\.random\s*\(/,
+        why: 'Random.next(int) is a compareAndSet loop on a single shared AtomicLong seed. Math.random() routes every caller through one process-wide Random, so N threads fight over one seed. Per-entity / per-tick RNG (loot, spread, particles) makes it hot.',
+        fix: 'Use ThreadLocalRandom.current().nextInt(...) — per-thread state, no CAS. For reproducible per-object streams use a dedicated non-shared Random/RandomGenerator. Never call Math.random() on a hot path.',
+        guide: 'JVM — Random vs ThreadLocalRandom',
+    },
+    {
+        id: 'threadlocal-get-hot',
+        title: 'ThreadLocal.get() probed per iteration',
+        tags: ['jvm'],
+        trace: /^java\.lang\.ThreadLocal#get$|^java\.lang\.ThreadLocal\$ThreadLocalMap#(getEntry|getEntryAfterMiss)$/,
+        source: /\bThreadLocal\b/,
+        why: "ThreadLocal.get() fetches the thread's ThreadLocalMap and does an open-addressed hash probe — cheap once, but per iteration of a tight loop it adds up. Many getEntryAfterMiss frames mean a collision-heavy or leaking map (linear probing goes long).",
+        fix: 'Hoist the .get() out of the loop into a local and reuse it. If the map is unexpectedly large (lots of getEntryAfterMiss), suspect a ThreadLocal leak.',
+        guide: 'JVM — ThreadLocal',
+    },
+    {
+        id: 'charset-encode-hot',
+        title: 'String↔bytes charset encode/decode on a hot path',
+        tags: ['jvm'],
+        // String#getBytes and java.lang.StringCoding are stable frames; the
+        // private encode*/decode* leaf names were verified on JDK 21 and may
+        // differ on 25/26 — they sit in the alternation as a bonus, a renamed
+        // one simply never matches while the stable frames still fire.
+        trace: /^java\.lang\.String#(getBytes|encode|encodeUTF8|encodeASCII|encode8859_1|encodeWithEncoder|decodeWithDecoder|decodeUTF8_UTF16)$|^java\.lang\.StringCoding#/,
+        source: /\.getBytes\s*\(|new String\s*\(\s*\w+\s*,|StandardCharsets/,
+        why: 'String.getBytes() and new String(bytes) allocate a fresh byte/char array and run a full charset encode/decode every call. On packet serialisation, NBT or network paths that is per-message allocation and GC pressure.',
+        fix: 'Encode constant strings once and reuse the byte[]. Prefer an explicit StandardCharsets.UTF_8 (skips a charset-name lookup) and, on hot paths, reuse a ByteBuffer/CharsetEncoder or write into a shared buffer instead of round-tripping through String.',
+        guide: 'JVM — charset encode/decode',
+    },
+    {
+        id: 'uuid-parse-format',
+        title: 'UUID.fromString / toString per entity or packet',
+        tags: ['jvm'],
+        trace: /^java\.util\.UUID#(fromString|fromString1|toString)$/,
+        // fromString/randomUUID are the allocating calls; a bare `UUID` mention
+        // (a type annotation, an import) is not — don't match it.
+        source: /\bUUID\.fromString\s*\(|\bUUID\.randomUUID\s*\(/,
+        why: 'UUID.fromString validates and parses 36 chars (falling to fromString1 for non-canonical input) allocating along the way; toString builds a fresh 36-char string. Doing either per-player / per-packet (map keys, logging) is avoidable allocation.',
+        fix: 'Store and pass the UUID object directly — never keep the string form as a map key. Parse/format only at the true I/O boundary, and cache toString() if you must emit it repeatedly for the same UUID.',
+        guide: 'JVM — UUID',
+    },
+    {
+        id: 'enum-values-valueof',
+        title: 'Enum.valueOf lookup / values() array clone',
+        tags: ['jvm'],
+        // The values() clone is JIT-inlined into the enum's synthetic method and
+        // won't reliably sample as a JDK frame — the source signal carries that
+        // half; the trace covers the valueOf() directory lookup.
+        trace: /^java\.lang\.Enum#valueOf$|^java\.lang\.Class#enumConstantDirectory$/,
+        // require a capitalised receiver so `SomeEnum.values()` matches but the
+        // ubiquitous `map.values()` / lowercase-var.valueOf() does not.
+        source: /\b[A-Z]\w*\.values\s*\(\s*\)|\b[A-Z]\w*\.valueOf\s*\(/,
+        why: 'Enum.valueOf(cls, name) does a HashMap lookup via enumConstantDirectory (built lazily on first use). Separately, the synthesised MyEnum.values() clones its backing $VALUES array on every call — a hidden allocation inside for (x : MyEnum.values()).',
+        fix: 'Cache MyEnum.values() once in a static final array (or use EnumSet/EnumMap). Replace repeated valueOf(name) with a prebuilt Map<String,MyEnum> or a direct reference.',
+        guide: 'JVM — enums',
+    },
+    {
+        id: 'linkedlist-random-access',
+        title: 'LinkedList indexed access is O(n)',
+        tags: ['jvm'],
+        trace: /^java\.util\.LinkedList#(get|node|indexOf)$/,
+        source: /\bLinkedList\b/,
+        why: 'LinkedList.get(i) calls node(i), which walks the chain from the nearest end — O(n). A for (i…) list.get(i) loop is O(n²), and pointer-chasing thrashes cache far worse than an array walk.',
+        fix: 'Use ArrayList for indexed access. If you only iterate, use the enhanced-for/Iterator (O(n) total) not get(i). Reserve LinkedList for genuine deque use — and even then ArrayDeque is usually faster.',
+        guide: 'JVM — collection choice',
+    },
+    {
+        id: 'class-name-alloc',
+        title: 'Class.getSimpleName / getCanonicalName in logging',
+        tags: ['jvm'],
+        trace: /^java\.lang\.Class#(getSimpleName|getSimpleName0|getCanonicalName|getCanonicalName0)$/,
+        source: /getSimpleName\s*\(|getCanonicalName\s*\(|getClass\s*\(\s*\)\s*\.\s*get/,
+        why: 'getSimpleName()/getCanonicalName() compute and allocate a new string (parsing the binary name, resolving enclosing/component classes) and are not cached the way getName() is. obj.getClass().getSimpleName() in a per-tick log line allocates every call — even when the log level discards it.',
+        fix: 'Cache the class-name string once, or use a constant tag. Guard debug logging with a level check so the name is never computed when disabled. getName() is cheaper (cached) if you need a name at all.',
+        guide: 'JVM — Class name reflection',
+    },
+    {
+        id: 'split-hot',
+        title: 'String.split compiling a throwaway Pattern',
+        tags: ['jvm'],
+        trace: /^java\.lang\.String#split$/,
+        source: /\.split\s*\(/,
+        why: 'String.split has a fast path only for a single non-metacharacter delimiter (and a 2-char escaped one). Anything else — a multi-char delimiter, or a metachar like . | $ \\ ( — falls to Pattern.compile(regex).split(...), compiling and discarding a Pattern every call.',
+        fix: 'For a fixed single-char separator the fast path is fine; on a truly hot path prefer indexOf/substring. For anything regex-shaped hoist a static final Pattern and call pattern.split(s). Beware split(".") — that is "split on any char", almost never intended.',
+        guide: 'JVM — String.split fast path',
+    },
+    {
+        id: 'blocking-io-compute-thread',
+        title: 'Blocking file I/O on a tick / compute thread',
+        tags: ['jvm'],
+        // Higher-level Files#*/BufferedReader#readLine frames are stable; the
+        // native leaf (FileInputStream#readBytes vs sun.nio.ch.*) is
+        // provider/JDK-dependent, so this leans on the API frames.
+        trace: /^java\.nio\.file\.Files#(readAllLines|readAllBytes|readString|newBufferedReader|lines)$|^java\.io\.(BufferedReader#readLine|FileInputStream#read(Bytes)?|RandomAccessFile#read)$/,
+        source: /Files\.(readAllLines|readAllBytes|readString|newBufferedReader)|new FileReader|new BufferedReader/,
+        why: 'These are synchronous blocking syscalls. On a tick / region / compute thread, time here is the thread stalled on the disk, not working, and it does not scale with CPU. Files.readAllLines also allocates the whole file as a List<String>.',
+        fix: 'Move config/data loading to startup or a dedicated IO/async thread and hand results back. Cache file contents in memory. A plugin reading a file every tick is the bug, not the disk speed.',
+        guide: 'JVM — blocking IO off the compute thread',
+    },
+    {
+        id: 'digest-zip-hot',
+        title: 'Per-call MessageDigest / Deflater compression',
+        tags: ['jvm'],
+        // java.util.zip / java.security.MessageDigest frames are stable; the SHA
+        // leaf (sun.security.provider.DigestBase#implCompress) is provider-dependent.
+        trace: /^java\.util\.zip\.(Deflater|Inflater)#(deflate|inflate|deflateBytes|inflateBytes)$|^java\.security\.MessageDigest(\$Delegate)?#(digest|update|engineDigest)$|^sun\.security\.provider\.DigestBase#(engineUpdate|implCompress(MultiBlock)?)$/,
+        source: /MessageDigest\.getInstance|new Deflater|new Inflater|GZIPOutputStream|\.digest\s*\(/,
+        why: 'Cryptographic hashing (MessageDigest) and zlib compression (Deflater/Inflater) are CPU-heavy. MessageDigest.getInstance per call also does a provider lookup and allocates state. Hashing every packet/chunk or gzipping per message is a large steady-state CPU sink.',
+        fix: 'Reuse a Deflater/Inflater (reset() between uses) instead of allocating per message. Cache a MessageDigest per thread (they are not thread-safe) and reset() it. Question whether a cryptographic hash is needed — a cheap non-crypto hash may suffice for dedup/keys.',
+        guide: 'JVM — digest / compression',
     },
 ];
