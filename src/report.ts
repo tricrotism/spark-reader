@@ -39,6 +39,21 @@ function pct(v: number): string {
     return `${p.toExponential(1)}%`;
 }
 
+/**
+ * Render a `label value` field where `value` may span multiple lines (the
+ * systemic `fix` fields are numbered steps). Continuation lines are indented to
+ * sit flush under the first line's value, so a multi-line fix reads as a list
+ * rather than wrapping back to the left margin. `indent` is the leading padding
+ * before the label; `label` is the visible (uncoloured) label text.
+ */
+function labeled(indent: string, label: string, value: string): string {
+    const cont = ' '.repeat(indent.length + label.length + 1);
+    return value
+        .split('\n')
+        .map((line, i) => (i === 0 ? `${indent}${dim(label)} ${line}` : `${cont}${line}`))
+        .join('\n');
+}
+
 const ms = (v: number) => `${v.toFixed(2)}ms`;
 
 function bytes(n: number): string {
@@ -209,8 +224,8 @@ function hotspot(h: Hotspot, i: number, opts: { showDelta: boolean }): string[] 
         const tag = f.confidence === 'high' ? red('●') : yellow('○');
         out.push('');
         out.push(`    ${tag} ${bold(f.rule.title)}  ${dim(f.rule.tags.join('/'))}`);
-        out.push(`      ${dim('why ')} ${f.rule.why}`);
-        out.push(`      ${dim('fix ')} ${f.rule.fix}`);
+        out.push(labeled('      ', 'why ', f.rule.why));
+        out.push(labeled('      ', 'fix ', f.rule.fix));
         out.push(`      ${dim('per ')} ${dim(f.rule.guide)}`);
         if (f.traceFrame) out.push(`      ${dim('trace')} ${dim(f.traceFrame)}`);
         if (f.sourceLine) out.push(`      ${dim('line ')} ${dim(`${f.sourceLine.n}:`)} ${f.sourceLine.text.trim()}`);
@@ -312,8 +327,8 @@ function allocSite(s: AllocSite, i: number, totalBytes: number): string[] {
         const tag = f.confidence === 'high' ? red('●') : yellow('○');
         out.push('');
         out.push(`    ${tag} ${bold(f.rule.title)}  ${dim(f.rule.tags.join('/'))}`);
-        out.push(`      ${dim('why ')} ${f.rule.why}`);
-        out.push(`      ${dim('fix ')} ${f.rule.fix}`);
+        out.push(labeled('      ', 'why ', f.rule.why));
+        out.push(labeled('      ', 'fix ', f.rule.fix));
         out.push(`      ${dim('per ')} ${dim(f.rule.guide)}`);
         if (f.traceFrame) out.push(`      ${dim('trace')} ${dim(f.traceFrame)}`);
     }
@@ -412,8 +427,8 @@ export function renderScan(report: import('./scan.ts').ScanReport): string {
         const more = r.totalMatches > r.matches.length ? dim(` (showing ${r.matches.length} of ${r.totalMatches})`) : '';
         push([
             `${yellow('○')} ${bold(r.rule.title)}  ${tags}  ${bold(`${r.totalMatches}`)} ${dim(`match${r.totalMatches === 1 ? '' : 'es'} in ${r.fileCount} file${r.fileCount === 1 ? '' : 's'}`)}${more}`,
-            `    ${dim('why ')} ${r.rule.why}`,
-            `    ${dim('fix ')} ${r.rule.fix}`,
+            labeled('    ', 'why ', r.rule.why),
+            labeled('    ', 'fix ', r.rule.fix),
             ...r.matches.map((m) => `    ${cyan(`${m.repoPath}:${m.line}`)}  ${dim(m.text.length > 100 ? `${m.text.slice(0, 100)}…` : m.text)}`),
         ]);
     }

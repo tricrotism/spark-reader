@@ -30,7 +30,7 @@ export const FOLIA_RULES: Rule[] = [
         source: /\bgetScheduler\s*\(\s*\)\s*\.\s*(?:runTask|schedule(?:Sync|Async))|new\s+BukkitRunnable\b|\.\s*runTask(?:Timer|Later|Asynchronously|LaterAsynchronously)?\s*\(/,
         why: 'On Folia every Bukkit-scheduler method throws — CraftScheduler.handle() begins with `if (true) throw new UnsupportedOperationException()`, so runTask / runTaskLater / runTaskTimer / scheduleSyncRepeatingTask AND the async variants all fail, and `new BukkitRunnable().runTask*` goes through the same path. Code ported from Paper that schedules this way is simply broken on Folia.',
         fix: 'Pick the scheduler that matches the work: `Bukkit.getGlobalRegionScheduler()` for server-global state, `Bukkit.getRegionScheduler()` for a world+location, `entity.getScheduler()` for entity work (it hops to the entity\'s owning region), or `Bukkit.getAsyncScheduler()` for off-thread I/O (TimeUnit-based, not ticks).',
-        guide: 'Folia — schedulers (CraftScheduler.handle throws)',
+        guide: 'Folia — schedulers (CraftScheduler.handle throws) · REMEDIATION.md#folia',
     },
     {
         id: 'folia-sync-teleport',
@@ -41,7 +41,7 @@ export const FOLIA_RULES: Rule[] = [
         source: /\.\s*teleport\s*\(/,
         why: 'On Folia synchronous teleport throws: ServerPlayer#teleport(TeleportTransition) is `throw new UnsupportedOperationException("Must use teleportAsync while in region threading")`. A cross-region/cross-world destination isn\'t owned by the calling region, so it can\'t be moved there synchronously.',
         fix: 'Use `entity.teleportAsync(location[, cause])`, which returns a CompletableFuture<Boolean> — it loads the destination on the owning region then moves the entity. Chain follow-up work off the future (and re-check `isOnline()`/validity in the callback), never assume the entity moved on the next line.',
-        guide: 'Folia — Entity#teleportAsync (sync teleport throws)',
+        guide: 'Folia — Entity#teleportAsync (sync teleport throws) · REMEDIATION.md#folia',
     },
     {
         id: 'folia-global-region-scheduler-overuse',
@@ -50,7 +50,7 @@ export const FOLIA_RULES: Rule[] = [
         source: /getGlobalRegionScheduler\s*\(\s*\)\s*\.\s*(?:run|runDelayed|runAtFixedRate|execute)\b/,
         why: 'The global region is a single thread shared by the whole server. Routing per-entity, per-location or high-frequency work through getGlobalRegionScheduler() serialises it there while every region waits — the exact bottleneck the folia-global-tick-bottleneck trace rule detects as a symptom.',
         fix: 'Scope the work to where it belongs: `entity.getScheduler()` for entity work, `Bukkit.getRegionScheduler().run(plugin, location, …)` for a world position. Reserve the global scheduler for genuinely server-global state with no world or entity context (world time, weather, server-wide config).',
-        guide: 'Folia — RegionScheduler / EntityScheduler over the global scheduler',
+        guide: 'Folia — RegionScheduler / EntityScheduler over the global scheduler · REMEDIATION.md#folia',
     },
     // NOTE: a `getOnlinePlayers()`-iteration rule was deliberately dropped — it
     // can't tell a safe .name/uuid read (or a message send) from a cross-region
@@ -66,6 +66,6 @@ export const FOLIA_RULES: Rule[] = [
         trace: /^ca\.spottedleaf\.moonrise\.common\.util\.TickThread#(?:ensureTickThread|isTickThreadFor)$|^io\.papermc\.paper\.threadedregions\.RegionizedServer#ensureGlobalTickThread$/,
         why: 'These are Folia\'s region-ownership gates — the region-threading analog of AsyncCatcher#catchOp. TickThread.ensureTickThread throws when you touch an entity/chunk owned by a different region thread; RegionizedServer.ensureGlobalTickThread guards global-only state (weather, time, force-loaded chunks). A frame here means code is reaching across region boundaries.',
         fix: 'Move the offending access onto the owning region via the right scheduler before touching the state — RegionScheduler for a location, EntityScheduler for an entity — and hand results back through the scheduler rather than a captured reference. Read the caller above this frame: it captured an entity/location on one region and used it on another.',
-        guide: 'Folia — thread ownership (TickThread.ensureTickThread, Moonrise)',
+        guide: 'Folia — thread ownership (TickThread.ensureTickThread, Moonrise) · REMEDIATION.md#folia',
     },
 ];

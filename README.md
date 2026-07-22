@@ -98,6 +98,8 @@ Rule packs layer, and **a later pack overrides an earlier rule by id**. `list-co
 
 `rulePacks: "auto"` (the default) enables a pack only when the profile shows evidence for it — Kotlin (`kotlin.`/`kotlinx.`) frames present, Groovy frames present, Minecraft frames present, and so on. Override with `--rules jvm,kotlin,paper`.
 
+Each finding prints a one-line `fix`; the `per` line is its attribution, and for the **systemic** rules (GC, blocking I/O / syscalls, lock & CAS contention, JIT / classloading, CPU-heavy native) it also points at [`REMEDIATION.md`](REMEDIATION.md) — the long form. That's the read-and-act playbook: per category, what number in the report proves it, the code change that moves it, the exact JVM flag baseline, and the number that should drop afterwards. The rule's `fix` is the summary; the doc is the detail.
+
 ## Rule confidence
 
 Each rule fires on a **trace** signal (a frame in the live stack — it actually ran) and/or a **source** signal (a regex on the mapped line — locates it).

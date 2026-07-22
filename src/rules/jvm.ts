@@ -98,8 +98,12 @@ export const JVM_RULES: Rule[] = [
         // and Monitor::lock still do NOT exist — deliberately not matched.)
         trace: /^libjvm\.so#(G1(CardSet|ParScanThreadState|RemSet|CollectedHeap|BarrierSet|BarrierSetRuntime|YoungCollector|CMTask|AllocRegion|DirtyCardQueueSet)::|AccessInternal::PostRuntimeDispatch<G1BarrierSet|MemAllocator::(mem_)?allocate|InstanceKlass::allocate_(instance|objArray)|(ObjArray|TypeArray)Klass::allocate|ObjArrayAllocator::initialize|OptoRuntime::new_instance_C|Runtime1::new_instance)/,
         why: 'These are G1 internals: card-set / remembered-set work and copy_to_survivor_space mean objects are surviving young collections, and cross-region reference writes (the oop_access_barrier / dirty-card-queue frames) are flooding the write barrier. Allocation slow-path frames (MemAllocator::mem_allocate, the *Klass::allocate array paths) mean the TLAB is being exhausted — you are allocating faster than G1 can keep up.',
-        fix: "Attack the allocation source rather than tuning flags first — the surrounding stack shows who is allocating. If tuning is needed, Aikar's flags with a large -XX:G1NewSizePercent are the standard baseline. Note: these are libjvm.so frames and only resolve on JDKs shipping debug symbols (Corretto/Liberica/Zulu do; stock Temurin ships a stripped libjvm and collapses them to raw addresses).",
-        guide: 'JVM — G1GC (OpenJDK 21–26)',
+        fix:
+            '1. Cut allocation at the source — the stack above names who; run an --alloc profile for bytes/tick. Every allocation rule below (boxing, string-concat, charset, uuid, itemstack-nms) feeds this.\n' +
+            '2. Cache what does not change (a scoreboard line, a parsed Component) and pre-size collections you fill to a known size.\n' +
+            "3. If promotion-bound (G1CardSet / copy_to_survivor frames), enlarge young gen — Aikar's flags with -XX:G1NewSizePercent=40 -XX:G1MaxNewSizePercent=50.\n" +
+            '4. Only if pauses (not throughput) hurt, swap to generational ZGC (-XX:+UseZGC -XX:+ZGenerational). Verify: native:gc share drops.',
+        guide: 'JVM — G1GC (OpenJDK 21–26) · REMEDIATION.md#gc',
     },
     {
         id: 'jit-churn',
@@ -113,8 +117,12 @@ export const JVM_RULES: Rule[] = [
         // native image — ANY frame in it is compile activity, so match it broadly.
         trace: /^libjvm\.so#(Compile::|Compilation::|C2Compiler::compile_method|Compiler::compile_method|CompileBroker::|JVMCICompiler::|JVMCIRuntime::compile_method|JVMCIEnv::call_HotSpotJVMCIRuntime_compileMethod|CompilerToVM::|PhaseIdealLoop::|PhaseChaitin::Register_Allocate|Matcher::match|SystemDictionary::|ClassFileParser::parse_stream)|^libjvmcicompiler\.so#|^(java\.lang\.ClassLoader|jdk\.internal\.loader\.BuiltinClassLoader|java\.net\.URLClassLoader)#(loadClass|loadClassOrNull|findClass)$/,
         why: 'JIT compilation (C2, C1, or JVMCI/Graal) runs on background compiler threads, and class loading resolves and parses bytecode under a lock. Both are expected immediately after startup or a plugin/script reload — the JVM warming up, not your workload.',
-        fix: 'If the profile covers startup, ignore it and re-profile once warm. If it is sustained on a long-running server, something is generating or repeatedly loading classes at runtime — look for script reloads, dynamic proxies, or a classloader leak. (On a Graal/JVMCI JIT the compiler itself can also allocate in a separate libjvmcicompiler.so.)',
-        guide: 'JVM — JIT / classloading (OpenJDK 21–26, incl. JVMCI/Graal)',
+        fix:
+            '1. Is it warmup? Compile/classload right after boot or a /reload means nothing — re-profile the background profiler’s trailing hour, warm.\n' +
+            '2. If sustained an hour in, something generates/loads classes at runtime: script reloads (GroovyShell/eval), dynamic proxies, per-call lambda metafactory, or a classloader leak. Read the frame above to find who.\n' +
+            '3. ClassFileParser::parse_stream hot → runtime bytecode gen (ASM/ByteBuddy) — move it to build time or cache the class.\n' +
+            '4. If the code cache filled (-Xlog:codecache), the JIT stops and everything runs interpreted — bump -XX:ReservedCodeCacheSize=512M.',
+        guide: 'JVM — JIT / classloading (OpenJDK 21–26, incl. JVMCI/Graal) · REMEDIATION.md#jit',
     },
     {
         id: 'lock-contention',
@@ -125,8 +133,12 @@ export const JVM_RULES: Rule[] = [
         // is kept for JDK 21–23. Verified vs jdk-25+36 and seen in a real JDK 25 dump.
         trace: /^libjvm\.so#(ObjectMonitor::(enter|EnterI|enter_internal|enter_with_contention_mark)|Mutex::lock_contended|PlatformEvent::park|Parker::park|Unsafe_Park)|^java\.util\.concurrent\.locks\.AbstractQueuedSynchronizer\$ConditionObject#await$/,
         why: 'ObjectMonitor::enter_internal (EnterI before JDK 24) is the inflated-monitor slow path — a synchronized block that is genuinely contended, not merely present. On a tick/region thread this is time spent waiting rather than working, and a lock shared across regions serialises regions that should run in parallel.',
-        fix: 'Find the shared mutable state above this frame and scope it per-region, or replace it with a concurrent structure suited to the access pattern. Read this rule carefully: parked worker and scheduler threads are idle, not contended — only trust it on a thread that should be doing work.',
-        guide: 'JVM — lock contention (OpenJDK 21–26; EnterI renamed enter_internal in JDK 24)',
+        fix:
+            '1. First, sanity-check the thread: parked worker/scheduler threads (Parker::park) are idle, not contended — only act on a thread that should be working.\n' +
+            '2. Find the shared mutable state above this frame and stop sharing it — scope it per-region/per-thread. That removes the contention; no flag does.\n' +
+            '3. If it must be shared, pick the structure for the access pattern: ConcurrentHashMap over synchronized{HashMap}, LongAdder over AtomicLong for counters.\n' +
+            '4. Shrink the critical section — compute outside the lock, hold it only for the mutation (no I/O or formatting inside).',
+        guide: 'JVM — lock contention (EnterI renamed enter_internal in JDK 24) · REMEDIATION.md#locks',
     },
     {
         id: 'string-concat-hot',
@@ -147,8 +159,10 @@ export const JVM_RULES: Rule[] = [
         tags: ['jvm'],
         trace: /^java\.lang\.ClassLoader#(loadClass|defineClass|findClass)$|^java\.net\.URLClassLoader#findClass$|^jdk\.internal\.loader\./,
         why: 'Classloading during normal operation means classes are being resolved lazily or generated at runtime. Each load takes a lock and hits the filesystem or a jar.',
-        fix: 'Expected at startup and after a reload. Sustained later means runtime code generation, dynamic proxies, or a classloader leak — check what is above this frame.',
-        guide: 'JVM — classloading',
+        fix:
+            '1. Expected at startup and after a reload — re-profile warm before acting.\n' +
+            '2. Sustained an hour in means runtime code generation, dynamic proxies, or a classloader leak — read the frame above to find who. A heap class-histogram (heap) showing many versions of one class name is the leak tell.',
+        guide: 'JVM — classloading · REMEDIATION.md#jit',
     },
     {
         id: 'stream-overhead',
@@ -192,8 +206,11 @@ export const JVM_RULES: Rule[] = [
         trace: /^jdk\.internal\.misc\.Unsafe#getAndAddLong$|^java\.util\.concurrent\.atomic\.Striped64#longAccumulate$/,
         source: /new Atomic(Long|Integer)|\.(incrementAndGet|getAndIncrement|getAndAdd|addAndGet)\s*\(/,
         why: 'AtomicLong.getAndIncrement/getAndAdd bottom out in Unsafe.getAndAddLong, a compare-and-set spin on one shared cache line. Under multi-thread contention the CAS keeps failing and the loop burns CPU. A hot Striped64.longAccumulate means even a LongAdder is contending its cells.',
-        fix: 'For a summed counter read infrequently, use LongAdder/LongAccumulator (per-thread cells, no shared CAS). Keep AtomicLong only where every update needs the exact current value. If longAccumulate is hot, the real fix is usually reducing update frequency.',
-        guide: 'JVM — atomic contention (Unsafe#getAndAddLong / Striped64)',
+        fix:
+            '1. Summed counter read infrequently → LongAdder/LongAccumulator (per-thread cells, no shared CAS). Keep AtomicLong only where every read needs the exact live value.\n' +
+            '2. If Striped64.longAccumulate itself is hot, even a LongAdder is contending its cells — the real fix is lowering update frequency (batch N updates into one, or sample).\n' +
+            '3. Better still, make the counter per-region/per-thread so there is nothing to CAS.',
+        guide: 'JVM — atomic contention (Unsafe#getAndAddLong / Striped64) · REMEDIATION.md#locks',
     },
     {
         id: 'shared-random-contention',
@@ -202,8 +219,10 @@ export const JVM_RULES: Rule[] = [
         trace: /^java\.util\.Random#next$/,
         source: /new Random\s*\(|Math\.random\s*\(/,
         why: 'Random.next(int) is a compareAndSet loop on a single shared AtomicLong seed. Math.random() routes every caller through one process-wide Random, so N threads fight over one seed. Per-entity / per-tick RNG (loot, spread, particles) makes it hot.',
-        fix: 'Use ThreadLocalRandom.current().nextInt(...) — per-thread state, no CAS. For reproducible per-object streams use a dedicated non-shared Random/RandomGenerator. Never call Math.random() on a hot path.',
-        guide: 'JVM — Random vs ThreadLocalRandom',
+        fix:
+            '1. Use ThreadLocalRandom.current().nextInt(...) — per-thread state, no CAS. Never call Math.random() on a hot path (it routes every thread through one shared Random).\n' +
+            '2. For reproducible per-object streams, give each object its own non-shared Random/RandomGenerator instead of one global seed.',
+        guide: 'JVM — Random vs ThreadLocalRandom · REMEDIATION.md#locks',
     },
     {
         id: 'threadlocal-get-hot',
@@ -296,8 +315,12 @@ export const JVM_RULES: Rule[] = [
         trace: /^java\.nio\.file\.Files#(readAllLines|readAllBytes|readString|newBufferedReader|lines)$|^java\.io\.(BufferedReader#readLine|FileInputStream#read(Bytes)?|RandomAccessFile#read)$/,
         source: /Files\.(readAllLines|readAllBytes|readString|newBufferedReader)|new FileReader|new BufferedReader/,
         why: 'These are synchronous blocking syscalls. On a tick / region / compute thread, time here is the thread stalled on the disk, not working, and it does not scale with CPU. Files.readAllLines also allocates the whole file as a List<String>.',
-        fix: 'Move config/data loading to startup or a dedicated IO/async thread and hand results back. Cache file contents in memory. A plugin reading a file every tick is the bug, not the disk speed.',
-        guide: 'JVM — blocking IO off the compute thread',
+        fix:
+            '1. Move it off the thread — config/data/DB reads belong at startup or on a dedicated async executor that hands the result back. A plugin reading a file every tick is the bug, not the disk.\n' +
+            '2. Cache the parsed result in memory; invalidate on change (a file watch), not by re-reading per tick.\n' +
+            '3. Batch the syscall — many small writes into one buffered flush, fsync-per-record into a group commit — to amortise the kernel crossing.\n' +
+            '4. OS side: keep the world on local NVMe (never NFS), and leave the box several GB of RAM for the page cache instead of handing it all to -Xmx.',
+        guide: 'JVM — blocking IO off the compute thread · REMEDIATION.md#io',
     },
     {
         id: 'digest-zip-hot',
@@ -308,7 +331,11 @@ export const JVM_RULES: Rule[] = [
         trace: /^java\.util\.zip\.(Deflater|Inflater)#(deflate|inflate|deflateBytes|inflateBytes)$|^java\.security\.MessageDigest(\$Delegate)?#(digest|update|engineDigest)$|^sun\.security\.provider\.DigestBase#(engineUpdate|implCompress(MultiBlock)?)$/,
         source: /MessageDigest\.getInstance|new Deflater|new Inflater|GZIPOutputStream|\.digest\s*\(/,
         why: 'Cryptographic hashing (MessageDigest) and zlib compression (Deflater/Inflater) are CPU-heavy. MessageDigest.getInstance per call also does a provider lookup and allocates state. Hashing every packet/chunk or gzipping per message is a large steady-state CPU sink.',
-        fix: 'Reuse a Deflater/Inflater (reset() between uses) instead of allocating per message. Cache a MessageDigest per thread (they are not thread-safe) and reset() it. Question whether a cryptographic hash is needed — a cheap non-crypto hash may suffice for dedup/keys.',
-        guide: 'JVM — digest / compression',
+        fix:
+            '1. Reuse the object — one Deflater/Inflater with reset() between uses, one MessageDigest per thread with reset() (neither is thread-safe) — not one per message.\n' +
+            '2. Question the algorithm: a cryptographic hash for a dedup/cache key is overkill — a fast non-crypto hash (xxHash, Murmur3) is far cheaper. Use crypto only where you need crypto.\n' +
+            '3. Drop the Deflater level from BEST_COMPRESSION(9) toward BEST_SPEED(1) on CPU-bound network paths, and do not compress payloads under ~1 KB at all.\n' +
+            '4. AES/SHA/CRC32 intrinsics are default-on where the CPU supports them — if a hash is unexpectedly slow, confirm with -XX:+PrintFlagsFinal | grep -i sha before assuming.',
+        guide: 'JVM — digest / compression · REMEDIATION.md#cpu-native',
     },
 ];
