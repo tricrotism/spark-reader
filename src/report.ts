@@ -36,7 +36,9 @@ function pct(v: number): string {
     if (p >= 10) return `${p.toFixed(1)}%`;
     if (p >= 1) return `${p.toFixed(2)}%`;
     if (p >= 0.01) return `${p.toFixed(3)}%`;
-    return `${p.toExponential(1)}%`;
+    
+    const decimals = Math.min(100, Math.ceil(-Math.log10(p)) + 1);
+    return `${p.toFixed(decimals)}%`;
 }
 
 /**

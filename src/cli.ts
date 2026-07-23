@@ -7,9 +7,10 @@ import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { analyse, type Hotspot } from './analyze.ts';
 import { analyseAllocations } from './alloc.ts';
 import { buildClassifier } from './attribute.ts';
-import { decode } from './decode.ts';
+import { decode, type Decoded } from './decode.ts';
 import { load } from './fetch.ts';
 import { analyseHeap } from './heap.ts';
+import { histogramFromHprof, isHprof } from './hprof.ts';
 import { renderAllocation, renderHeap, renderSampler, renderScan } from './report.ts';
 import { detectPacks, PACKS, resolveRules } from './rules/index.ts';
 import { scanCodebase } from './scan.ts';
@@ -216,11 +217,23 @@ async function main(): Promise<void> {
     const config = await loadConfig(configPath);
     process.stderr.write(`· config ${configPath}\n`);
 
-    process.stderr.write('· fetching\n');
-    const loaded = await load(target);
-
-    process.stderr.write('· decoding\n');
-    const decoded = await decode(loaded.buffer, loaded.type);
+    // A real binary heap dump (jmap / -XX:+HeapDumpOnOutOfMemoryError /
+    // `/spark heapdump`) is far too large to buffer, so stream it into the same
+    // flat histogram spark's heap summary yields instead of going through load().
+    let decoded: Decoded;
+    let code: string;
+    if (await isHprof(target)) {
+        process.stderr.write('· hprof binary heap dump — streaming class histogram\n');
+        const data = await histogramFromHprof(target, (m) => process.stderr.write(m));
+        decoded = { type: 'heap', data };
+        code = basename(target);
+    } else {
+        process.stderr.write('· fetching\n');
+        const loaded = await load(target);
+        process.stderr.write('· decoding\n');
+        decoded = await decode(loaded.buffer, loaded.type);
+        code = loaded.code;
+    }
 
     if (decoded.type === 'heap') {
         const classifier = buildClassifier(config);
@@ -310,7 +323,7 @@ async function main(): Promise<void> {
             limit: values.limit ? Number(values.limit) : 25,
         });
         process.stdout.write(
-            values.json ? `${JSON.stringify({ code: loaded.code, scope, ...alloc }, null, 2)}\n` : `${renderAllocation(alloc, classifier, { stacks: values.stacks })}\n`,
+            values.json ? `${JSON.stringify({ code, scope, ...alloc }, null, 2)}\n` : `${renderAllocation(alloc, classifier, { stacks: values.stacks })}\n`,
         );
         return;
     }
@@ -327,7 +340,7 @@ async function main(): Promise<void> {
         process.stdout.write(
             `${JSON.stringify(
                 {
-                    code: loaded.code,
+                    code,
                     metadata: model.metadata,
                     scope,
                     threadCount: analysis.threadCount,
