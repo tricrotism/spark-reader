@@ -6,3 +6,4 @@ test/*.sparkheap
 
 # per-user; copy config.json.example to config.json and set your own repo paths
 config.json
+.claude

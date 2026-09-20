@@ -4,7 +4,7 @@ import type { Config, Node } from './types.ts';
 /**
  * Classifies a stack frame by owner.
  *
- * "Ours" is defined entirely by config, not hardcoded — point config.json at any
+ * "Ours" is defined entirely by config, not hardcoded. Point config.json at any
  * repo with any package prefixes and this works on it. The built-in categories
  * below only cover the platform underneath, and are checked AFTER the configured
  * codebases so your own packages always win.
@@ -66,8 +66,8 @@ export function normaliseClass(className: string): Normalised {
 }
 
 // arkgroovy compiles with indy = true, so script frames sit under a layer of
-// invokedynamic glue. These frames are the bridge, never the cause — blame walks
-// straight through them to find the code someone actually wrote.
+// invokedynamic glue. These frames are the bridge, never the cause, so blame
+// walks straight through them to find the code someone actually wrote.
 const GLUE_PREFIXES = [
     'java.lang.invoke.',
     'org.codehaus.groovy.runtime.callsite',
@@ -90,7 +90,70 @@ export interface Classifier {
     ourNames: string[];
 }
 
+/**
+ * Third-party roots that get shaded into plugin jars.
+ *
+ * spark maps a class to whichever jar loaded it, which is a fact about the
+ * classloader and not about responsibility. `it.unimi.dsi.fastutil` credited to
+ * one chat plugin is true and useless: the server's fastutil time is almost all
+ * NMS calling it. So these never terminate a blame walk and never widen to a
+ * package prefix. A row still reads `plugin:X` when spark named it and nothing
+ * called it, because at that point spark's answer is the only one there is.
+ */
+const SHADED_ROOTS = [
+    'it.unimi.dsi.',
+    'com.google.',
+    'org.apache.',
+    'kotlin.',
+    'kotlinx.',
+    'net.kyori.',
+    'io.netty.',
+    'com.mojang.',
+    'org.slf4j.',
+    'com.zaxxer.',
+    'org.bson.',
+    'com.mongodb.',
+    'dev.morphia.',
+    'org.sqlite.',
+    'com.fasterxml.',
+    'org.objectweb.',
+    'com.github.benmanes.',
+];
+
+/** True for a library whose caller, not its classloader, is the responsible party. */
+export function isShadedLibrary(className: string): boolean {
+    return SHADED_ROOTS.some((r) => className.startsWith(r));
+}
+
+/**
+ * package prefix -> the one plugin it belongs to, where that is unambiguous.
+ *
+ * spark only records a source for classes it resolved, ~1,300 on a real profile,
+ * so a plugin's hot inner class routinely misses. Exo-Topper printed as 0% of a
+ * profile it owned 74% of one thread pool in, purely because the two classes
+ * spark happened to name were not the ones that ran hot. Widening a miss to the
+ * longest package prefix that maps to exactly one plugin recovers it.
+ */
+function buildPackageIndex(classSources: Record<string, string>): Map<string, string | null> {
+    const seen = new Map<string, string | null>();
+
+    for (const [className, source] of Object.entries(classSources)) {
+        if (isShadedLibrary(className)) continue;
+        const segments = className.split('.');
+        // at least two segments: `com` or `me` alone is shared by everyone
+        for (let i = 2; i < segments.length; i++) {
+            const prefix = segments.slice(0, i).join('.');
+            const current = seen.get(prefix);
+            if (current === undefined) seen.set(prefix, source);
+            else if (current !== source) seen.set(prefix, null); // ambiguous
+        }
+    }
+
+    return seen;
+}
+
 export function buildClassifier(config: Config, classSources: Record<string, string> = {}): Classifier {
+    const packageIndex = buildPackageIndex(classSources);
     const ours = config.codebases.map((c) => ({ name: c.name, prefixes: c.packages, exclude: c.exclude ?? [] }));
     const ourNames = ours.map((o) => o.name);
     const ourSet = new Set(ourNames);
@@ -138,8 +201,18 @@ export function buildClassifier(config: Config, classSources: Record<string, str
         }
 
         // spark records which plugin/mod each class came from
-        const source = classSources[base] ?? classSources[className];
+        const source = classSources[base] ?? classSources[className] ?? inferSource(base);
         return source ? `plugin:${source}` : 'other';
+    }
+
+    function inferSource(className: string): string | null {
+        if (isShadedLibrary(className)) return null;
+        const segments = className.split('.');
+        for (let i = segments.length - 1; i >= 2; i--) {
+            const hit = packageIndex.get(segments.slice(0, i).join('.'));
+            if (hit) return hit;
+        }
+        return null;
     }
 }
 

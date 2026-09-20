@@ -9,14 +9,14 @@ import type { RawThreadNode } from './types.ts';
  * --thread works but requires knowing the fork's thread names, which differ.
  *
  * Detection is primarily STRUCTURAL and therefore fork-agnostic: a tick thread
- * is one whose call tree contains the server tick loop. Every Paper fork —
- * Purpur, Pufferfish, Leaf, Folia — shares the NMS `ServerLevel#tick` /
+ * is one whose call tree contains the server tick loop. Every Paper fork, from
+ * Purpur to Pufferfish to Leaf to Folia, shares the NMS `ServerLevel#tick` and
  * `MinecraftServer#tick*` frames because they're all Mojang-mapped downstream of
  * Paper. Regionised forks also root in `io.papermc.paper.threadedregions`.
  *
- * A name signal is UNIONED in (not used as a fallback) to catch world/region
- * threads whose specific tick frame this doesn't pattern-match — e.g. an
- * off-main "Async World Thread - <world>" — without pulling in async plugin
+ * A name signal is UNIONED in, not used as a fallback, to catch world and region
+ * threads whose specific tick frame this doesn't pattern-match, such as an
+ * off-main "Async World Thread - <world>". It stays clear of async plugin
  * scheduler pools ("Craft Scheduler Thread", "helper-scheduler"), which do real
  * work but are not the tick.
  */

@@ -1,3 +1,4 @@
+import { resolveWaiting } from './idle.ts';
 import type { Frame, Model, Node, RawThreadNode, SamplerData, Thread } from './types.ts';
 
 /**
@@ -10,7 +11,7 @@ import type { Frame, Model, Node, RawThreadNode, SamplerData, Thread } from './t
  * IndexedListBuilder appends without deduping, so every node has exactly one
  * parent and the walk below cannot double-count.
  *
- * times[i] pairs positionally with SamplerData.time_windows[i] — ProtoTimeEncoder
+ * times[i] pairs positionally with SamplerData.time_windows[i]. ProtoTimeEncoder
  * emits a full-length array, zero-filled for windows the node was absent from.
  */
 
@@ -23,7 +24,7 @@ function addInto(target: Float64Array, src: ArrayLike<number> | undefined): Floa
 }
 
 /**
- * JVM hidden classes carry a per-definition address suffix — Paper generates
+ * JVM hidden classes carry a per-definition address suffix. Paper generates
  * event executors this way since 1.21.4, so `MethodHandleEventExecutorTemplate`
  * appears as `.../0x00007f2a1c3d4e50` with a DIFFERENT address per registered
  * listener and per restart. Aggregating on the raw name shatters one logical
@@ -53,9 +54,10 @@ function walkThread(thread: RawThreadNode, windowCount: number): Thread {
         selfTimes: zeros(windowCount),
         parent: -1,
         depth: 0,
+        waiting: false,
     }));
 
-    // Link parents and depth with an explicit stack — a 1-hour profile nests
+    // Link parents and depth with an explicit stack. A 1-hour profile nests
     // deep enough that recursion risks blowing the JS stack.
     const roots = thread.children_refs ?? [];
     const stack: Array<{ ref: number; depth: number; parent: number }> = roots.map((ref) => ({
@@ -88,8 +90,11 @@ function walkThread(thread: RawThreadNode, windowCount: number): Thread {
         node.selfTimes = self;
     }
 
+    // after parent linking, so the ancestor walk can resolve caller-dependent waits
+    for (const node of nodes) node.waiting = resolveWaiting(nodes, node);
+
     const totalByWindow = addInto(zeros(windowCount), Float64Array.from(thread.times ?? []));
-    // older data can omit the thread's own times — fall back to summing its roots
+    // older data can omit the thread's own times, so fall back to summing roots
     if (totalByWindow.every((v) => v === 0)) {
         for (const ref of roots) addInto(totalByWindow, nodes[ref]?.times);
     }
@@ -113,9 +118,13 @@ export function buildModel(data: SamplerData, opts: { threadFilter?: (name: stri
     // Aggregate self time per unique frame across every call path and thread.
     // Self time is the safe thing to aggregate this way; inclusive time would
     // double-count under recursion.
+    // Waiting nodes are left out so the frame table sums to active time. One
+    // frame key can be both: libc read is a hotspot under a region file and idle
+    // under the console, and only the console nodes drop.
     const frames = new Map<string, Frame>();
     for (const thread of threads) {
         for (const node of thread.nodes) {
+            if (node.waiting) continue;
             const key = frameKey(node.className, node.methodName);
             let f = frames.get(key);
             if (!f) {

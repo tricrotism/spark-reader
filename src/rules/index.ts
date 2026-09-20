@@ -28,7 +28,7 @@ export const PACKS: Record<string, Rule[]> = {
     mchub: MCHUB_RULES,
 };
 
-/** Order matters — later packs override earlier ones by rule id. */
+/** Order matters: later packs override earlier ones by rule id. */
 const PACK_ORDER = ['jvm', 'kotlin', 'groovy', 'paper', 'folia', 'mchub'];
 
 /**
@@ -40,7 +40,7 @@ export function detectPacks(model: Model): string[] {
 
     for (const frame of model.frames.values()) {
         const c = frame.className;
-        // Kotlin stdlib / coroutines frames prove Kotlin is running — the user's
+        // Kotlin stdlib / coroutines frames prove Kotlin is running. The user's
         // own Kotlin classes carry their package prefix, not `kotlin.`.
         if (!evidence.kotlin && (c.startsWith('kotlin.') || c.startsWith('kotlinx.'))) {
             evidence.kotlin = true;
@@ -54,7 +54,7 @@ export function detectPacks(model: Model): string[] {
         ) {
             evidence.paper = true;
         }
-        // Folia's regionised threading package is Folia-only — not in regular Paper
+        // Folia's regionised threading package is Folia-only, absent from Paper
         if (!evidence.folia && c.startsWith('io.papermc.paper.threadedregions.')) {
             evidence.folia = true;
         }

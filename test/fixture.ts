@@ -3,8 +3,8 @@
  * Builds a synthetic spark profile with a KNOWN regression planted in it, so the
  * pipeline can be verified without waiting on a real incident.
  *
- * The tree is written in spark's real wire shape — a flat node pool plus
- * children_refs — so this exercises the pool walk, not a convenient fiction.
+ * The tree is written in spark's real wire shape, a flat node pool plus
+ * children_refs, so this exercises the pool walk, not a convenient fiction.
  * Class names are real mchub2 classes so source resolution is exercised too.
  *
  * Ground truth planted here:
@@ -99,7 +99,7 @@ async function main(): Promise<void> {
             start_time: BASE_WINDOW * 60_000,
             end_time: (BASE_WINDOW + WINDOWS.length) * 60_000,
             interval: 10_000,
-            comment: 'synthetic fixture — planted regression in window 4',
+            comment: 'synthetic fixture with a planted regression in window 4',
             number_of_ticks: 7200,
             sampler_mode: 'EXECUTION',
             sampler_engine: 'JAVA',

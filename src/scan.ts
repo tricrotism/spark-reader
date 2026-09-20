@@ -8,13 +8,13 @@ import type { Config } from './types.ts';
  *
  * The profiler answers "what actually ran hot". This answers a different
  * question by reading the codebase directly: "where do the catalogued
- * anti-patterns appear at all" — no profile required. It runs each rule's
+ * anti-patterns appear at all", with no profile required. It runs each rule's
  * `source` regex (the same verified patterns the profiler uses to confirm a hot
  * frame) over every configured source file.
  *
  * These are `○`-confidence by nature: a match is a place the pattern occurs, not
  * proof it is hot. A `.each {}` in cold startup code is fine. So the scan is a
- * worklist to cross-reference against a profile, not a verdict on its own — and
+ * worklist to cross-reference against a profile, not a verdict on its own, and
  * it deliberately drops the broadest heuristic rules (see SCAN_EXCLUDE) that only
  * mean something when a trace also fired.
  */
@@ -76,8 +76,8 @@ function parseIgnores(lines: string[]): Map<number, Set<string> | 'all'> {
     return map;
 }
 
-// Rules whose `source` pattern is a deliberate broad heuristic — it flags every
-// compound assignment / every interpolated string and is only a true positive
+// Rules whose `source` pattern is a deliberate broad heuristic. It flags every
+// compound assignment and every interpolated string, and is only a true positive
 // when a trace also fired. In a pure static scan they are pure noise.
 const SCAN_EXCLUDE = new Set(['groovy-reference-boxing', 'kotlin-captured-var-boxing']);
 

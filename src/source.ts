@@ -31,7 +31,7 @@ async function* walk(dir: string): AsyncGenerator<string> {
     try {
         entries = await readdir(dir, { withFileTypes: true });
     } catch {
-        return; // configured root doesn't exist — caller reports it
+        return; // configured root doesn't exist; the caller reports it
     }
     for (const e of entries) {
         if (SKIP.has(e.name)) continue;
@@ -43,7 +43,7 @@ async function* walk(dir: string): AsyncGenerator<string> {
 
 export interface Found {
     file: string;
-    /** The source root the file was found under — the package root. */
+    /** The source root the file was found under, which is the package root. */
     root: string;
 }
 
@@ -100,7 +100,7 @@ async function indexFile(found: Found, index: SourceIndex): Promise<void> {
         }
     }
 
-    // script-body files, and a path-derived alias for declared ones — registered
+    // script-body files, and a path-derived alias for declared ones, registered
     // only if nothing better claimed the name
     const implicit = implicitClassName(found);
     if (!index.has(implicit)) index.set(implicit, { file: found.file, line: declared ? 1 : 1 });
@@ -136,7 +136,7 @@ export async function loadIndex(config: Config, opts: { refresh?: boolean } = {}
             };
             if (cached.signature === sig) return new Map(cached.entries);
         } catch {
-            // no usable cache — rebuild
+            // no usable cache, so rebuild
         }
     }
     const index = await buildIndex(config);

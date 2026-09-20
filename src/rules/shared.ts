@@ -2,8 +2,8 @@
  * A performance anti-pattern the profiler can catch.
  *
  * Two independent signals:
- *   trace  — a frame in the live stack. Strong: it actually ran.
- *   source — a regex over the mapped source line. Locates and confirms it.
+ *   trace   a frame in the live stack. Strong, because it actually ran.
+ *   source  a regex over the mapped source line. Locates and confirms it.
  *
  * A `trace` regex must match a class#method that GENUINELY appears in a JVM
  * stack trace. An invented-but-plausible class name is worse than no rule: it
@@ -20,7 +20,7 @@ export interface Rule {
     source?: RegExp;
     why: string;
     fix: string;
-    /** Attribution — a doc section, or the source of the claim. */
+    /** Attribution: a doc section, or the source of the claim. */
     guide: string;
 }
 

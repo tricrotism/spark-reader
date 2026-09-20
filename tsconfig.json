@@ -6,7 +6,7 @@
     "moduleResolution": "nodenext",
     "types": ["node"],
 
-    // Node runs these files directly by stripping types — no build step. That
+    // Node runs these files directly by stripping types, with no build step. That
     // requires every construct to be erasable (no enums, namespaces, or
     // parameter properties) and relative imports to carry the .ts extension.
     "allowImportingTsExtensions": true,

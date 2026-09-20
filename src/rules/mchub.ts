@@ -5,11 +5,11 @@ import type { Rule } from './shared.ts';
  * guidance attached.
  *
  * Everything with a CLAUDE.md citation is lifted from mchub2/CLAUDE.md rather
- * than invented — the value is saying "the profiler proves the thing your guide
+ * than invented. The value is saying "the profiler proves the thing your guide
  * already warns about is firing", not offering generic advice you didn't ask for.
  *
- * Rules here override same-id rules from jvm/groovy/paper packs. Point the tool
- * at a different server and the generic version applies instead.
+ * Rules here override same-id rules from the jvm, groovy and paper packs. Point
+ * the tool at a different server and the generic version applies instead.
  */
 export const MCHUB_RULES: Rule[] = [
     // ---- overrides: generic problem, MCHub's own prescribed fix ----
@@ -20,8 +20,8 @@ export const MCHUB_RULES: Rule[] = [
         trace: /#fillInStackTrace$|^java\.lang\.Throwable#<init>$/,
         source: /\btry\s*\{|catch\s*\(/,
         why: 'Constructing an exception runs Throwable.fillInStackTrace, a native walk of the whole stack. CLAUDE.md records this already showing up hot in the profiler once before.',
-        fix: 'Null-guard / pre-check for the common case instead of try/catch — ItemUtils.getId reads the meta+tag directly and only narrow-catches a genuinely malformed value rather than building and discarding an NPE on every AIR item. Note the hidden instance: Groovy integer `/` throws and catches an ArithmeticException internally for non-terminating results — use intdiv().',
-        guide: 'CLAUDE.md Performance — "Never use exceptions as control flow on a hot path"',
+        fix: 'Null-guard or pre-check for the common case instead of try/catch. ItemUtils.getId reads the meta and tag directly and only narrow-catches a genuinely malformed value rather than building and discarding an NPE on every AIR item. Note the hidden instance: Groovy integer `/` throws and catches an ArithmeticException internally for non-terminating results, so use intdiv().',
+        guide: 'CLAUDE.md Performance · "Never use exceptions as control flow on a hot path"',
     },
     {
         id: 'list-contains-in-loop',
@@ -30,8 +30,8 @@ export const MCHUB_RULES: Rule[] = [
         trace: /^java\.util\.(ArrayList|LinkedList|Arrays\$ArrayList)#(contains|indexOf)$/,
         source: /\.contains\s*\(/,
         why: 'ArrayList.contains() is an O(n) linear scan; once per tick or per player it turns into an O(n²) shape in disguise.',
-        fix: 'Track active IDs, flagged players or protected positions in a HashSet/HashMap — or ConcurrentHashMap if the state is static and shared (see CLAUDE.md Thread Safety).',
-        guide: 'CLAUDE.md Performance — "Set/Map for repeated membership checks"',
+        fix: 'Track active IDs, flagged players or protected positions in a HashSet or HashMap, or a ConcurrentHashMap if the state is static and shared (see CLAUDE.md Thread Safety).',
+        guide: 'CLAUDE.md Performance · "Set/Map for repeated membership checks"',
     },
     {
         id: 'inline-sort',
@@ -39,9 +39,9 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'jvm'],
         trace: /^java\.util\.(Arrays|Collections|TimSort|ComparableTimSort|List)#(sort|sort0)$|^java\.util\.stream\.SortedOps/,
         source: /\.sort\s*\(|\.toSorted\s*\(|\.sort\s*\{/,
-        why: 'Re-sorting a list every time a value changes is O(n log n) per update — the leaderboard/ranking shape.',
-        fix: 'Maintain order incrementally: a TreeSet/TreeMap keyed by score, or Redis sorted sets (ZADD/ZINCRBY, read back with ZREVRANGE). One update becomes O(log n), reading top-k becomes O(k).',
-        guide: 'CLAUDE.md Performance — "Don\'t sort inline on a hot path for leaderboards/rankings"',
+        why: 'Re-sorting a list every time a value changes is O(n log n) per update, the leaderboard shape.',
+        fix: 'Maintain order incrementally: a TreeSet or TreeMap keyed by score, or Redis sorted sets (ZADD/ZINCRBY, read back with ZREVRANGE). One update becomes O(log n), reading top-k becomes O(k).',
+        guide: 'CLAUDE.md Performance · "Don\'t sort inline on a hot path for leaderboards/rankings"',
     },
     {
         id: 'boxing-pressure',
@@ -49,9 +49,9 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'jvm'],
         trace: /^java\.lang\.(Integer|Long)#valueOf$|^java\.util\.HashMap#(hash|resize)$/,
         source: /(HashMap|Map)\s*<\s*(Integer|Long)\s*,/,
-        why: 'A boxed HashMap<Integer,V>/<Long,V> allocates an object per key on every lookup and insert.',
-        fix: 'Use fastutil (it.unimi.dsi.fastutil) — Long2ObjectOpenHashMap, Int2ObjectOpenHashMap, Int2LongOpenHashMap. It ships inside the server jar (Paper/NMS depends on it) so it needs no new dependency, and WorldBlockEntityData.groovy and Mines.groovy already use it for exactly this. Reach for it only once profiling shows the boxing — not by default for every Map. (gnu.trove is NOT a dependency here — don\'t suggest it.)',
-        guide: 'CLAUDE.md Performance — "fastutil for hot int/long-keyed maps"',
+        why: 'A boxed HashMap<Integer,V> or HashMap<Long,V> allocates an object per key on every lookup and insert.',
+        fix: "Use fastutil (it.unimi.dsi.fastutil): Long2ObjectOpenHashMap, Int2ObjectOpenHashMap, Int2LongOpenHashMap. It ships inside the server jar because Paper and NMS depend on it, so it needs no new dependency, and WorldBlockEntityData.groovy and Mines.groovy already use it for exactly this. Reach for it only once profiling shows the boxing, not by default for every Map. gnu.trove is NOT a dependency here, so don't suggest it.",
+        guide: 'CLAUDE.md Performance · "fastutil for hot int/long-keyed maps"',
     },
     {
         id: 'cow-append',
@@ -59,9 +59,9 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'jvm'],
         trace: /^java\.util\.concurrent\.CopyOnWriteArrayList#(add|addAll|set)$/,
         source: /new CopyOnWriteArrayList/,
-        why: 'Every add copies the whole backing array — sequential appends are O(n²).',
+        why: 'Every add copies the whole backing array, so sequential appends are O(n²).',
         fix: 'Use ArrayList. If the list is shared static state, see CLAUDE.md Thread Safety for the right concurrent structure.',
-        guide: 'CLAUDE.md Performance — "Never use CopyOnWriteArrayList for sequential appends"',
+        guide: 'CLAUDE.md Performance · "Never use CopyOnWriteArrayList for sequential appends"',
     },
     {
         id: 'collection-resize',
@@ -69,8 +69,8 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'jvm'],
         trace: /^java\.util\.Arrays#copyOf$|^java\.util\.(HashMap#resize|ArrayList#grow)$/,
         why: 'Growing from default capacity while copying a known quantity churns through resize-and-copy.',
-        fix: 'Pre-size when copying/converting a known quantity — new ArrayList<>(source.size()), new HashMap<>(expectedSize).',
-        guide: 'CLAUDE.md Performance — "Pre-size collections"',
+        fix: 'Pre-size when copying or converting a known quantity: new ArrayList<>(source.size()), new HashMap<>(expectedSize).',
+        guide: 'CLAUDE.md Performance · "Pre-size collections"',
     },
     {
         id: 'groovy-closure-hot-path',
@@ -78,9 +78,9 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'groovy'],
         trace: /^org\.codehaus\.groovy\.runtime\.DefaultGroovyMethods#(each|eachWithIndex|collect|find|findAll|any|every|inject|sum|unique)$|\$_\w+_closure\d+#doCall$/,
         source: /\.(each|eachWithIndex|collect|find|findAll|any|every|removeIf)\s*\{/,
-        why: 'Every .each{} / .collect{} / .find{} / removeIf{} on a per-tick / per-block-break / per-entity / per-viewer path instantiates a fresh capturing Closure and pays SAM-coercion and DGM-dispatch cost.',
-        fix: 'Rewrite as `for (T x : coll)` — direct iteration, zero allocation. Hoist per-iteration invariants above the loop (e.g. `float angle = dir.angle as float` once, not per element). .each{} stays fine and idiomatic OFF hot paths — only rewrite when the line runs at hot-path frequency.',
-        guide: 'CLAUDE.md Performance — "Iterate hot paths with for loops, not closures"',
+        why: 'Every .each{}, .collect{}, .find{} or removeIf{} on a per-tick, per-block-break, per-entity or per-viewer path instantiates a fresh capturing Closure and pays SAM-coercion and DGM-dispatch cost.',
+        fix: 'Rewrite as `for (T x : coll)` for direct iteration with zero allocation. Hoist per-iteration invariants above the loop, for example `float angle = dir.angle as float` once rather than per element. .each{} stays fine and idiomatic OFF hot paths, so only rewrite when the line runs at hot-path frequency.',
+        guide: 'CLAUDE.md Performance · "Iterate hot paths with for loops, not closures"',
     },
     {
         id: 'dynamic-dispatch',
@@ -88,9 +88,9 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'groovy'],
         trace: /^org\.codehaus\.groovy\.vmplugin\.v\d+\.IndyInterface#|^groovy\.lang\.MetaClassImpl#invokeMethod$|^org\.codehaus\.groovy\.runtime\.callsite\./,
         source: /\bdef\s+\w+\s*=/,
-        why: 'arkgroovy compiles scripts with indy = true. A frame here means a call site did NOT resolve statically — something is untyped and falling back to runtime dispatch despite @CompileStatic.',
-        fix: 'Never use `def` — declare the type explicitly (`CurrencyStorage scales = Exports.ptr("scales") as CurrencyStorage`). Type every closure parameter: event handlers, scheduler callbacks, menu click handlers, computeIfAbsent, thenAccept. If the type is genuinely unknowable, write `Object` explicitly.',
-        guide: 'CLAUDE.md Groovy — "Never use def" / "Always type closure parameters"',
+        why: 'arkgroovy compiles scripts with indy = true. A frame here means a call site did NOT resolve statically, so something is untyped and falling back to runtime dispatch despite @CompileStatic.',
+        fix: 'Never use `def`. Declare the type explicitly (`CurrencyStorage scales = Exports.ptr("scales") as CurrencyStorage`). Type every closure parameter: event handlers, scheduler callbacks, menu click handlers, computeIfAbsent, thenAccept. If the type is genuinely unknowable, write `Object` explicitly.',
+        guide: 'CLAUDE.md Groovy · "Never use def" and "Always type closure parameters"',
     },
     {
         id: 'bigdecimal-divide',
@@ -98,9 +98,9 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'groovy'],
         trace: /^java\.math\.BigDecimal#(divide|<init>|setScale)$/,
         source: /\bnew BigDecimal\s*\(/,
-        why: 'Plain `/` returns a BigDecimal in dynamic Groovy and throws/catches an ArithmeticException internally for non-terminating results. new BigDecimal(double) also has non-deterministic decimal expansion.',
-        fix: 'Use `rank.intdiv(1000) as int` for integer division and BigDecimal.valueOf(long) over new BigDecimal(double). Hoist multiplier/perk/BigDecimal constants above the loop. Branch out no-op multiplies — multiplier == 1.0 is the common case, skip the multiply and setScale. Cache values that only change at bucket boundaries (prestige every 1000 ranks, ascension every 5000).',
-        guide: 'CLAUDE.md Performance — "Math in hot loops"',
+        why: 'Plain `/` returns a BigDecimal in dynamic Groovy and throws and catches an ArithmeticException internally for non-terminating results. new BigDecimal(double) also has non-deterministic decimal expansion.',
+        fix: 'Use `rank.intdiv(1000) as int` for integer division and BigDecimal.valueOf(long) over new BigDecimal(double). Hoist multiplier, perk and BigDecimal constants above the loop. Branch out no-op multiplies, since multiplier == 1.0 is the common case and you can skip the multiply and setScale. Cache values that only change at bucket boundaries, such as prestige every 1000 ranks and ascension every 5000.',
+        guide: 'CLAUDE.md Performance · "Math in hot loops"',
     },
 
     // ---- MCHub / ArkGroovy specific ----
@@ -110,9 +110,9 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'arkgroovy'],
         trace: /^com\.ngxdev\.arkgroovy\.enviorment\.Exports#(ptr|get)$/,
         source: /Exports\.(ptr|get)\s*\(/,
-        why: 'Each Exports.ptr call is a map lookup. There are ~5.6k call sites in mchub2, so one landing inside a per-tick loop is easy to miss.',
+        why: 'Each Exports.ptr call is a map lookup. There are roughly 5.6k call sites in mchub2, so one landing inside a per-tick loop is easy to miss.',
         fix: 'Resolve the closure once above the loop and reuse it: `Closure<Location> getSpawn = Exports.ptr("getSpawnLocation") as Closure<Location>` then `players.each { Player p -> getSpawn.call(p) }`.',
-        guide: 'CLAUDE.md Performance — "Cache Exports.ptr(...) closures before hot loops"',
+        guide: 'CLAUDE.md Performance · "Cache Exports.ptr(...) closures before hot loops"',
     },
     {
         id: 'schedulers-sync',
@@ -120,9 +120,9 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'arkgroovy'],
         trace: /^com\.ngxdev\.arkgroovy\.helper\.Schedulers#sync$/,
         source: /Schedulers\.sync\s*\(\s*\)/,
-        why: 'The server runs regionised threading; Schedulers.sync() funnels through the single global main thread and becomes a bottleneck.',
-        fix: 'Use `world.execute { }` for world-scoped entity/block work: `player.world.execute { entity.teleport(location); display.text(component) }`. Keep Schedulers.sync() only for server-global ops with no world context.',
-        guide: 'CLAUDE.md Thread Safety — "world.execute { } for world-scoped ops"',
+        why: 'The server runs regionised threading, and Schedulers.sync() funnels through the single global main thread and becomes a bottleneck.',
+        fix: 'Use `world.execute { }` for world-scoped entity and block work: `player.world.execute { entity.teleport(location); display.text(component) }`. Keep Schedulers.sync() only for server-global ops with no world context.',
+        guide: 'CLAUDE.md Thread Safety · "world.execute { } for world-scoped ops"',
     },
     {
         id: 'bukkit-api-async',
@@ -131,8 +131,8 @@ export const MCHUB_RULES: Rule[] = [
         trace: /^org\.bukkit\.craftbukkit\..*#(asyncCatcher|ensureMain)|^org\.spigotmc\.AsyncCatcher#catchOp$/,
         source: /Schedulers\.async\s*\(\s*\)/,
         why: 'Entities, inventories, particles and TextDisplay.text(...) are Bukkit API and belong on a world thread. This is a correctness bug, not just a performance one.',
-        fix: 'Do the Mongo/Redis/HTTP call inside Schedulers.async().run{}, then hand the result to `world.execute { }` to touch the world. Guard with `if (player.isOnline())` after the bounce.',
-        guide: 'CLAUDE.md Thread Safety — "Async I/O, then bounce to world.execute { }"',
+        fix: 'Do the Mongo, Redis or HTTP call inside Schedulers.async().run{}, then hand the result to `world.execute { }` to touch the world. Guard with `if (player.isOnline())` after the bounce.',
+        guide: 'CLAUDE.md Thread Safety · "Async I/O, then bounce to world.execute { }"',
     },
     {
         id: 'minimessage-per-tick',
@@ -141,16 +141,16 @@ export const MCHUB_RULES: Rule[] = [
         trace: /^net\.kyori\.adventure\.text\.minimessage\./,
         source: /MiniMessage\.format\s*\(/,
         why: 'MiniMessage.format(...) re-parses the tag string on every call. On a scoreboard, boss bar, hologram or repeating action bar that is once per tick, per viewer.',
-        fix: 'Parse once into a `static final Component`, or recompute only when the underlying value actually changes rather than every tick/update.',
-        guide: 'CLAUDE.md Performance — "Cache parsed Components for text rebuilt every tick"',
+        fix: 'Parse once into a `static final Component`, or recompute only when the underlying value actually changes rather than every tick or update.',
+        guide: 'CLAUDE.md Performance · "Cache parsed Components for text rebuilt every tick"',
     },
     {
         id: 'broadcast-all-players',
         title: 'Cosmetic packets broadcast to every online player',
         tags: ['mchub', 'paper'],
         source: /Bukkit\.getOnlinePlayers\s*\(\s*\)/,
-        why: 'High player-count worlds mean packet volume compounds fast — a broadcast that is fine for 10 players staggers at 300.',
-        fix: 'Clamp cosmetic/visual packets (particles, glow/metadata updates, custom display entities) to a tracking radius — filter to players a few chunks from the source, not Bukkit.getOnlinePlayers(). Send delta updates, not full refreshes: track the previously-sent value and only dispatch when it actually changed.',
+        why: 'High player-count worlds mean packet volume compounds fast. A broadcast that is fine for 10 players staggers at 300.',
+        fix: 'Clamp cosmetic and visual packets (particles, glow and metadata updates, custom display entities) to a tracking radius by filtering to players a few chunks from the source, not Bukkit.getOnlinePlayers(). Send delta updates, not full refreshes: track the previously-sent value and only dispatch when it actually changed.',
         guide: 'CLAUDE.md Network Packet Optimization',
     },
     {
@@ -159,8 +159,8 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub', 'paper'],
         source: /\.chunk\.[xz]\b|\.getChunk\s*\(\s*\)/,
         why: 'block.chunk.x allocates a Chunk object just to read a coordinate.',
-        fix: 'Use `x >> 4` / `z >> 4` for block-to-chunk coords.',
-        guide: 'CLAUDE.md Performance — "Use >> 4 for block→chunk coords"',
+        fix: 'Use `x >> 4` and `z >> 4` for block-to-chunk coords.',
+        guide: 'CLAUDE.md Performance · "Use >> 4 for block→chunk coords"',
     },
     {
         id: 'string-chunk-key',
@@ -168,18 +168,18 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['mchub'],
         trace: /^java\.lang\.String#(hashCode|equals)$|^org\.codehaus\.groovy\.runtime\.GStringImpl#/,
         source: /getChunkKey\s*\(/,
-        why: 'The "$chunkX,$chunkZ" string key allocates and hashes a String per lookup. This is FINE for placement/lookup sites that fire a handful of times per player action.',
-        fix: 'Only once profiling proves per-tick cost: pack into a long — `long key = (chunkX & 0xFFFFFFFFL) | ((chunkZ & 0xFFFFFFFFL) << 32)` — paired with a fastutil Long2ObjectOpenHashMap. Light logic first; escalate only when it provably fails.',
-        guide: 'CLAUDE.md Performance — "Pack chunk coordinates into a single long key"',
+        why: 'The "$chunkX,$chunkZ" string key allocates and hashes a String per lookup. This is FINE for placement and lookup sites that fire a handful of times per player action.',
+        fix: 'Only once profiling proves per-tick cost, pack into a long: `long key = (chunkX & 0xFFFFFFFFL) | ((chunkZ & 0xFFFFFFFFL) << 32)`, paired with a fastutil Long2ObjectOpenHashMap. Light logic first; escalate only when it provably fails.',
+        guide: 'CLAUDE.md Performance · "Pack chunk coordinates into a single long key"',
     },
     {
         id: 'mongo-on-tick',
         title: 'Database call on a tick thread',
         tags: ['mchub'],
         trace: /^com\.mongodb\.|^dev\.morphia\.|^io\.lettuce\.|^com\.zaxxer\.hikari\.|^org\.mariadb\./,
-        why: 'A Mongo/Redis/SQL round-trip on a world thread stalls the tick for the whole latency of the call. Tick stability is economy stability on this network — a lag spike on block-break delays automated loops, throws off multipliers, and can trigger rollbacks.',
-        fix: 'Move the I/O into Schedulers.async().run{} and bounce back with world.execute{}. If it fires per-event, batch it: accumulate deltas in a thread-safe per-player buffer and flush on a short interval or at a meaningful boundary (logout, level-up, sell-cycle end). One periodic flush of N batched updates beats N individual writes.',
-        guide: 'CLAUDE.md Performance — "Batch high-frequency work" + Thread Safety',
+        why: 'A Mongo, Redis or SQL round-trip on a world thread stalls the tick for the whole latency of the call. Tick stability is economy stability on this network: a lag spike on block-break delays automated loops, throws off multipliers, and can trigger rollbacks.',
+        fix: 'Move the I/O into Schedulers.async().run{} and bounce back with world.execute{}. If it fires per-event, batch it: accumulate deltas in a thread-safe per-player buffer and flush on a short interval or at a meaningful boundary such as logout, level-up or sell-cycle end. One periodic flush of N batched updates beats N individual writes.',
+        guide: 'CLAUDE.md Performance · "Batch high-frequency work" plus Thread Safety',
     },
     {
         id: 'script-reload-poll',
@@ -188,7 +188,7 @@ export const MCHUB_RULES: Rule[] = [
         trace: /^com\.ngxdev\.arkgroovy\.enviorment\.ScriptingEnvironment#(reload|update0)$|^com\.ngxdev\.arkgroovy\.ArkGroovy#rebuildDirectoryTree$/,
         why: 'ScriptingEnvironment schedules reload() every second unless -Dprod=true. It stats every loaded script, walks all script roots, sleeps 101ms inline, and contends with the 30s cleanup task for the same lock on loadedScripts.',
         fix: 'Set -Dprod=true on production servers. If this is a dev box, ignore it.',
-        guide: 'arkgroovy2 ScriptingEnvironment.kt — runtime config, not a CLAUDE.md rule',
+        guide: 'arkgroovy2 ScriptingEnvironment.kt · runtime config, not a CLAUDE.md rule',
     },
     {
         id: 'groovy-recompile',
@@ -196,7 +196,7 @@ export const MCHUB_RULES: Rule[] = [
         tags: ['arkgroovy', 'groovy'],
         trace: /^groovy\.lang\.GroovyClassLoader#parseClass$|^org\.codehaus\.groovy\.control\.CompilationUnit#/,
         why: 'ScriptingEnvironment sets recompileGroovySource = true and calls parseClass(..., false), so the class is not cached and compilation can run on the reload thread and cascade to dependent scripts.',
-        fix: 'Expected right after a script reload. Sustained on production means the reload poller is running — see script-reload-poll.',
+        fix: 'Expected right after a script reload. Sustained on production means the reload poller is running, so see script-reload-poll.',
         guide: 'arkgroovy2 ScriptingEnvironment.kt',
     },
     {
@@ -204,17 +204,17 @@ export const MCHUB_RULES: Rule[] = [
         title: 'Command tree rebuilt / re-synced to clients',
         tags: ['arkgroovy', 'paper'],
         trace: /^com\.ngxdev\.arkgroovy\.enviorment\.PaperBrigadierForceRebuild#|^com\.ngxdev\.arkgroovy\.helper\.utils\.CommandMapUtil#(syncCommands|harmonizeCommandTree)$/,
-        why: 'Every script reload forces a Brigadier rebuild and re-sends the command tree to every player. Cloud @Command emits a brigadier node per typed @Argument, so the tree is large — and harmonizeCommandTree swaps node children to CopyOnWriteArrayList, paying a copy per write.',
-        fix: 'Keep argument counts and suggestion providers lean; gate large dev/admin subtrees behind a real @Permission (not bare assertOp(), which sets no Bukkit permission and broadcasts the whole subtree to everyone). Past ~11–13k nodes ViaBackwards silently stops translating the tree and newer clients lose tab-complete server-wide while the console shows no error. Diagnose with /dev cmdgraph.',
-        guide: 'CLAUDE.md Commands — "Mind the command-tree size"',
+        why: 'Every script reload forces a Brigadier rebuild and re-sends the command tree to every player. Cloud @Command emits a brigadier node per typed @Argument, so the tree is large, and harmonizeCommandTree swaps node children to CopyOnWriteArrayList, paying a copy per write.',
+        fix: 'Keep argument counts and suggestion providers lean; gate large dev and admin subtrees behind a real @Permission, not a bare assertOp(), which sets no Bukkit permission and broadcasts the whole subtree to everyone. Past roughly 11-13k nodes ViaBackwards silently stops translating the tree and newer clients lose tab-complete server-wide while the console shows no error. Diagnose with /dev cmdgraph.',
+        guide: 'CLAUDE.md Commands · "Mind the command-tree size"',
     },
     {
         id: 'per-event-progress-hook',
         title: 'Per-event progress/currency hook on a hot path',
         tags: ['mchub'],
         trace: /^scripts\.(shared|servers)\..*(battlepass|mastery|prestige|questline)/i,
-        why: 'Battle pass and mastery accumulate progress through many singular calls off block-break, kill, sell and mining events — each one a Mongo write, an Exports.ptr resolution, a recompute or a redraw. At hot-path frequency that load compounds fast.',
+        why: 'Battle pass and mastery accumulate progress through many singular calls off block-break, kill, sell and mining events, each one a Mongo write, an Exports.ptr resolution, a recompute or a redraw. At hot-path frequency that load compounds fast.',
         fix: 'Coalesce: accumulate deltas in a thread-safe in-memory per-player buffer and flush on a short interval or at a meaningful boundary. When you add or touch a per-event progress hook on a hot path, check whether it can ride an existing batch flush rather than calling straight through.',
-        guide: 'CLAUDE.md Performance — "Batch high-frequency work"',
+        guide: 'CLAUDE.md Performance · "Batch high-frequency work"',
     },
 ];

@@ -1,6 +1,6 @@
 /**
  * Shapes for spark's wire format, decoded with `keepCase: true` so field names
- * match the .proto files verbatim. These describe the decode boundary — the
+ * match the .proto files verbatim. These describe the decode boundary. The
  * protobuf runtime hands back plain objects, so these are assertions about what
  * spark sends, not guarantees the compiler can check.
  */
@@ -31,6 +31,74 @@ export interface PlatformMetadata {
     spark_version?: number;
 }
 
+/** spark.proto RollingAverageValues. */
+export interface RollingAverage {
+    mean?: number;
+    max?: number;
+    min?: number;
+    median?: number;
+    percentile95?: number;
+}
+
+/**
+ * One collector's stats, keyed by collector name ("G1 Young Generation", ...).
+ *
+ * `avg_frequency` is MILLISECONDS. Both sources compute it as uptime/total, so
+ * `total * avg_frequency` reconciles with `SystemStatistics.uptime` in each.
+ * Verified against two real profiles rather than assumed, because reading the
+ * unit wrong turns a 22-second pause interval into an 80-minute one.
+ */
+export interface GcInfo {
+    total?: number;
+    /** Mean pause duration in milliseconds. */
+    avg_time?: number;
+    /** Mean interval between collections in milliseconds. */
+    avg_frequency?: number;
+}
+
+export interface MemoryUsage {
+    used?: number;
+    committed?: number;
+    init?: number;
+    max?: number;
+}
+
+/** spark.proto SystemStatistics. Host and JVM facts, not server facts. */
+export interface SystemStatistics {
+    cpu?: {
+        threads?: number;
+        process_usage?: { last1m?: number; last15m?: number };
+        system_usage?: { last1m?: number; last15m?: number };
+        model_name?: string;
+    };
+    memory?: {
+        physical?: { used?: number; total?: number };
+        swap?: { used?: number; total?: number };
+    };
+    /** Cumulative counts from GarbageCollectorMXBean. */
+    gc?: Record<string, GcInfo>;
+    disk?: { used?: number; total?: number };
+    os?: { arch?: string; name?: string; version?: string };
+    java?: { vendor?: string; version?: string; vendor_version?: string; vm_args?: string };
+    uptime?: number;
+}
+
+/** spark.proto PlatformStatistics. What the server itself measures. */
+export interface PlatformStatistics {
+    memory?: { heap?: MemoryUsage; non_heap?: MemoryUsage };
+    /**
+     * spark's own collector view. Its `total` disagrees with the
+     * SystemStatistics count by orders of magnitude on real profiles, so only
+     * `avg_time` is used from here. See describeEnvironment.
+     */
+    gc?: Record<string, GcInfo>;
+    uptime?: number;
+    tps?: { last1m?: number; last5m?: number; last15m?: number; game_target_tps?: number };
+    mspt?: { last1m?: RollingAverage; last5m?: RollingAverage; game_max_ideal_mspt?: number };
+    ping?: { last15m?: RollingAverage };
+    player_count?: number;
+}
+
 export interface SamplerMetadata {
     start_time?: number;
     end_time?: number;
@@ -40,8 +108,8 @@ export interface SamplerMetadata {
     sampler_mode?: SamplerMode;
     sampler_engine?: 'JAVA' | 'ASYNC';
     platform_metadata?: PlatformMetadata;
-    platform_statistics?: unknown;
-    system_statistics?: unknown;
+    platform_statistics?: PlatformStatistics;
+    system_statistics?: SystemStatistics;
 }
 
 export interface RawStackTraceNode {
@@ -99,6 +167,8 @@ export interface Node {
     selfTimes: Float64Array;
     parent: number;
     depth: number;
+    /** Resolved in tree.ts, where the parent chain is available. See idle.ts. */
+    waiting: boolean;
 }
 
 export interface Thread {
@@ -119,7 +189,7 @@ export interface Frame {
 }
 
 export interface Model {
-    /** Sorted window ids. A window id is unixMillis / 60_000 — i.e. unix minutes. */
+    /** Sorted window ids. A window id is a 60_000ms slot, so roughly unix minutes. */
     windows: number[];
     windowCount: number;
     threads: Thread[];
@@ -134,7 +204,7 @@ export interface Model {
 
 /**
  * A codebase we own and can map frames back into. Nothing about this is
- * MCHub-specific — point it at any repo with any package prefixes.
+ * MCHub-specific. Point it at any repo with any package prefixes.
  */
 export interface Codebase {
     name: string;
@@ -145,7 +215,7 @@ export interface Codebase {
     packages: string[];
     /**
      * Prefixes to NOT claim, even when they match `packages`. For monorepos that
-     * shade or vendor third-party code under their own namespace — e.g.
+     * shade or vendor third-party code under their own namespace. For example,
      * relocated libraries under `com.zedarmc.balance.deps.` sit inside the owned
      * `com.zedarmc.` root but are not code you'd optimise. A more specific
      * exclude wins over a broader include.

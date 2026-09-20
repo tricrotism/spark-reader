@@ -18,7 +18,7 @@ export interface Loaded {
 }
 
 // spark compresses uploads, and depending on the path the original
-// Content-Encoding may already have been applied by fetch() or not at all —
+// Content-Encoding may already have been applied by fetch() or not at all, so
 // sniff magic bytes rather than trusting headers.
 function decompress(buf: Buffer): Buffer {
     if (buf.length < 2) return buf;

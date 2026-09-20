@@ -5,7 +5,7 @@ import type { Model, Node } from './types.ts';
  *
  * This is the difference between a meaningful percentage and a meaningless one.
  * spark's async engine (async-profiler) samples every thread in wall-clock mode.
- * A real server has hundreds of threads that are almost always parked — on a
+ * A real server has hundreds of threads that are almost always parked. On a
  * 221-thread sample, ~99.8% of the profile was threads sitting in epoll_wait or
  * Unsafe#park doing nothing. Dividing real work by that total makes everything
  * round to 0.0%.
@@ -15,7 +15,7 @@ import type { Model, Node } from './types.ts';
  * denominator rather than reported.
  *
  * Note this is NOT the same as "native". libjvm G1 and JIT frames are native AND
- * real work — they are exactly what allocation pressure looks like. Those stay
+ * real work. They are exactly what allocation pressure looks like, so they stay
  * in the denominator.
  */
 
@@ -40,7 +40,32 @@ const WAITING: Array<RegExp> = [
     /^io\.netty\.channel\.epoll\.Native#epollWait/,
 ];
 
-/** Native frames that ARE real work — kept in the denominator. */
+/**
+ * A blocking read is work or idle depending entirely on who called it, so it
+ * cannot live in WAITING. Reading a region file stalls a thread that had work to
+ * do; reading the terminal is a thread waiting for a human to type. Both land on
+ * the same libc leaf, and async-profiler resolves no argument to tell them apart.
+ */
+const BLOCKING_READ = /^libc\.so(\.\d+)*#(read|__read|readv|pread|pread64|recv|recvfrom)$/;
+
+/**
+ * Callers that make a blocking read idle. Matched against any ancestor frame.
+ *
+ * The console handler parks in read() on the terminal for the whole profile. On
+ * the 391-thread dump this was added for it held 28% of all "active" time, which
+ * understated every other share by a third, reported the thread as "100.0% busy",
+ * and pushed a false blocking-IO finding onto a thread with no tick budget.
+ *
+ * Structural rather than by thread name: jline is a line reader, so a blocking
+ * read underneath it is always waiting on input, on any fork.
+ */
+const WAITING_UNDER: Array<RegExp> = [
+    /^org\.jline\./,
+    /^java\.io\.Console#/,
+    /^jdk\.internal\.io\.JdkConsole/,
+];
+
+/** Native frames that ARE real work, and stay in the denominator. */
 const NATIVE_WORK: Array<{ pattern: RegExp; kind: 'gc' | 'jit' | 'vm' }> = [
     { pattern: /^libjvm\.so#.*(G1|OopOopIterate|CardSet|CardTable|HeapRegion|ParallelGC|ShenandoahGC|ZCollect|Rem[Ss]et|markWord|CollectedHeap|MemAllocator)/, kind: 'gc' },
     { pattern: /^libjvm\.so#.*(Compile|C2Compiler|C1_|Matcher|PhaseChaitin|PhaseIdealLoop|CodeHeap|nmethod|Assembler)/, kind: 'jit' },
@@ -51,6 +76,21 @@ const NATIVE_WORK: Array<{ pattern: RegExp; kind: 'gc' | 'jit' | 'vm' }> = [
 export function isWaiting(className: string, methodName: string): boolean {
     const key = `${className}#${methodName}`;
     return WAITING.some((p) => p.test(key));
+}
+
+/**
+ * Waiting including the caller-dependent cases. `nodes` is the thread's flat
+ * pool, so the ancestor walk follows Node.parent up to the root.
+ */
+export function resolveWaiting(nodes: Node[], node: Node): boolean {
+    if (isWaiting(node.className, node.methodName)) return true;
+    if (!BLOCKING_READ.test(`${node.className}#${node.methodName}`)) return false;
+
+    for (let up = node.parent; up >= 0; up = nodes[up]!.parent) {
+        const key = `${nodes[up]!.className}#${nodes[up]!.methodName}`;
+        if (WAITING_UNDER.some((p) => p.test(key))) return true;
+    }
+    return false;
 }
 
 export function nativeWorkKind(className: string, methodName: string): 'gc' | 'jit' | 'vm' | null {
@@ -75,7 +115,42 @@ export interface TimeSplit {
     jit: number;
 }
 
-const isWaitingNode = (n: Node) => isWaiting(n.className, n.methodName);
+const isWaitingNode = (n: Node) => n.waiting;
+
+export interface ThreadTime {
+    name: string;
+    /** Everything sampled on this thread, parked included. */
+    total: number;
+    /** total - parked. What this thread actually cost. */
+    active: number;
+}
+
+/**
+ * Active time per thread, biggest first.
+ *
+ * The owner breakdown answers "which code", this answers "which thread", and the
+ * two disagree in the way that matters: on the profile this was built against,
+ * the netty IO pool burned as much CPU as the tick thread, spread thin enough
+ * across packet handlers that no single owner row showed it.
+ */
+export function activeByThread(model: Model): ThreadTime[] {
+    const out: ThreadTime[] = [];
+
+    for (const thread of model.threads) {
+        let total = 0;
+        for (let i = 0; i < thread.totalByWindow.length; i++) total += thread.totalByWindow[i]!;
+
+        let waiting = 0;
+        for (const node of thread.nodes) {
+            if (!isWaitingNode(node)) continue;
+            for (let i = 0; i < node.selfTimes.length; i++) waiting += node.selfTimes[i]!;
+        }
+
+        out.push({ name: thread.name, total, active: Math.max(0, total - waiting) });
+    }
+
+    return out.sort((a, b) => b.active - a.active);
+}
 
 /**
  * Sum waiting time from self time. Self time is the right basis: a parked

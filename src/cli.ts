@@ -8,10 +8,13 @@ import { analyse, type Hotspot } from './analyze.ts';
 import { analyseAllocations } from './alloc.ts';
 import { buildClassifier } from './attribute.ts';
 import { decode, type Decoded } from './decode.ts';
+import { describeEnvironment } from './environment.ts';
 import { load } from './fetch.ts';
+import { recommendFlags } from './flags.ts';
+import { splitTime } from './idle.ts';
 import { analyseHeap } from './heap.ts';
 import { histogramFromHprof, isHprof } from './hprof.ts';
-import { renderAllocation, renderHeap, renderSampler, renderScan } from './report.ts';
+import { renderAllocation, renderFlags, renderHeap, renderSampler, renderScan } from './report.ts';
 import { detectPacks, PACKS, resolveRules } from './rules/index.ts';
 import { scanCodebase } from './scan.ts';
 import { loadIndex } from './source.ts';
@@ -22,7 +25,7 @@ import type { Config } from './types.ts';
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 const USAGE = `
-spark-reader — decode spark data and map it onto your codebase
+spark-reader · decode spark data and map it onto your codebase
 
   node src/cli.ts <code|url|file> [options]
 
@@ -47,16 +50,21 @@ Options:
   --bad <n>         how many windows count as "the bad ones"
   --rules <packs>   comma-separated: ${Object.keys(PACKS).join(',')}  (default: auto-detect)
   --scan            skip the profile entirely and STATICALLY scan source for every
-                    catalogued anti-pattern (source patterns). ○-confidence —
+                    catalogued anti-pattern (source patterns). ○-confidence:
                     locations, not proof of hotness; cross-check against a profile.
                       node src/cli.ts scan               scan config.json codebases
                       node src/cli.ts scan ./src         scan one directory, no config
                       node src/cli.ts scan ./src --rules kotlin,folia   specific packs
+  --flags           recommend JVM flags from THIS profile's runtime statistics
+                    (heap, GC pause behaviour, tick budget, CPU) and print the
+                    running command line with the changes applied. Every
+                    recommendation cites the number behind it; a check with no
+                    evidence in the profile prints nothing.
   --stacks          print full stacks for each regression
   --json            emit the analysis as JSON
   --config <path>   codebase config. Resolution order: --config, then
                     $SPARK_READER_CONFIG, then ./config.json (gitignored,
-                    per-user — copy config.json.example to start).
+                    per-user; copy config.json.example to start).
   --refresh-index   rebuild the class-to-file index from disk
   --help
 
@@ -85,7 +93,7 @@ async function loadConfig(path: string): Promise<Config> {
 
 /**
  * Where to find the codebase config, most specific first. config.json is
- * gitignored and per-user — each person copies config.json.example to
+ * gitignored and per-user: each person copies config.json.example to
  * config.json and points it at their own repos.
  *
  *   1. --config <path>       explicit, one-off
@@ -141,6 +149,7 @@ async function main(): Promise<void> {
             ours: { type: 'boolean', default: false },
             rules: { type: 'string' },
             scan: { type: 'boolean', default: false },
+            flags: { type: 'boolean', default: false },
             stacks: { type: 'boolean', default: false },
             json: { type: 'boolean', default: false },
             config: { type: 'string' },
@@ -150,8 +159,8 @@ async function main(): Promise<void> {
     });
 
     // `scan` reads the codebase directly and needs no profile. Two forms:
-    //   cli.ts scan                 — scan the codebases in config.json
-    //   cli.ts scan <dir>           — scan an ad-hoc directory, no config needed
+    //   cli.ts scan                 scan the codebases in config.json
+    //   cli.ts scan <dir>           scan an ad-hoc directory, no config needed
     // (`--scan <dir>` works too). An explicit dir wins over config.json.
     const doScan = values.scan || positionals[0] === 'scan';
     const scanPath = positionals[0] === 'scan' ? positionals[1] : values.scan ? positionals[0] : undefined;
@@ -223,7 +232,7 @@ async function main(): Promise<void> {
     let decoded: Decoded;
     let code: string;
     if (await isHprof(target)) {
-        process.stderr.write('· hprof binary heap dump — streaming class histogram\n');
+        process.stderr.write('· hprof binary heap dump · streaming class histogram\n');
         const data = await histogramFromHprof(target, (m) => process.stderr.write(m));
         decoded = { type: 'heap', data };
         code = basename(target);
@@ -247,7 +256,7 @@ async function main(): Promise<void> {
     process.stderr.write('· indexing source\n');
     const index = await loadIndex(config, { refresh: values['refresh-index'] });
     if (index.size === 0) {
-        process.stderr.write(`! no classes indexed from ${configPath} — check "path" and "sourceRoots"\n`);
+        process.stderr.write(`! no classes indexed from ${configPath}, check "path" and "sourceRoots"\n`);
     }
 
     process.stderr.write('· analysing\n');
@@ -275,18 +284,18 @@ async function main(): Promise<void> {
             scope = `auto-scoped to ${detected.names.size} tick thread(s) (${describeDetection(detected)})`;
             process.stderr.write(`· ${scope}\n`);
         } else if (detected.names.size >= allThreads.length && allThreads.length > 0) {
-            // every sampled thread is already a tick thread — nothing to scope
+            // every sampled thread is already a tick thread, so nothing to scope
             scope = `all ${allThreads.length} threads (already all tick threads)`;
         } else {
-            // no tick threads recognised — an unusual platform, or a proxy/client
+            // no tick threads recognised: an unusual platform, or a proxy/client
             // profile. Analyse everything rather than silently showing nothing.
-            scope = `all ${allThreads.length} threads (no tick threads recognised — unusual platform?)`;
+            scope = `all ${allThreads.length} threads (no tick threads recognised, unusual platform?)`;
         }
     } else {
         // default: every sampled thread. Percentages are still over ACTIVE time
         // (parked threads excluded from the denominator), so the mostly-idle
-        // pool doesn't distort them — use --tick-threads to narrow the frames.
-        scope = `all ${allThreads.length} threads — --tick-threads to auto-scope`;
+        // pool doesn't distort them. Use --tick-threads to narrow the frames.
+        scope = `all ${allThreads.length} threads · --tick-threads to auto-scope`;
     }
 
     const model = buildModel(decoded.data, threadFilter ? { threadFilter } : {});
@@ -297,7 +306,31 @@ async function main(): Promise<void> {
         );
     }
     if (!model.windowCount) {
-        process.stderr.write('! no time windows in this profile — window comparison unavailable\n');
+        process.stderr.write('! no time windows in this profile, window comparison unavailable\n');
+    }
+
+    // --flags asks a question about the runtime, not the code, so it short-circuits
+    // before the blame walk and source indexing that the hotspot report needs.
+    if (values.flags) {
+        const hasNativeSymbols = [...model.frames.values()].some(
+            (f) => /libjvm/.test(f.className) && f.methodName !== '' && !f.methodName.startsWith('0x'),
+        );
+        const env = describeEnvironment(model.metadata, {
+            hasNativeSymbols,
+            engine: model.metadata.sampler_engine ?? 'JAVA',
+        });
+        if (!env) {
+            throw new Error('this profile carries no runtime statistics, so there are no flags to read');
+        }
+        const time = splitTime(model);
+        const advice = recommendFlags({
+            env,
+            gcShareOfActive: time.active > 0 ? time.gc / time.active : null,
+        });
+        process.stdout.write(
+            values.json ? `${JSON.stringify({ code, environment: env, advice }, null, 2)}\n` : `${renderFlags(advice, env)}\n`,
+        );
+        return;
     }
 
     // --all / --micro default on; --ours / --no-micro opt back out.
@@ -343,6 +376,7 @@ async function main(): Promise<void> {
                     code,
                     metadata: model.metadata,
                     scope,
+                    environment: analysis.environment,
                     threadCount: analysis.threadCount,
                     time: {
                         total: analysis.time.total,

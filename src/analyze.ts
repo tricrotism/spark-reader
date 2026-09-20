@@ -1,9 +1,10 @@
-import { blameFrame, buildClassifier, normaliseClass, type Classifier, type Owner } from './attribute.ts';
-import { splitTime, type TimeSplit } from './idle.ts';
+import { buildClassifier, type Owner } from './attribute.ts';
+import { attributeFrames, ownerSelfTime, type AttributedFrame } from './blame.ts';
+import { describeEnvironment, type Environment } from './environment.ts';
+import { activeByThread, splitTime, type ThreadTime, type TimeSplit } from './idle.ts';
 import { detectPacks, evaluate, resolveRules, type Finding, type Rule } from './rules/index.ts';
 import { readAround, repoRelative, resolve, type SourceIndex, type SourceLine } from './source.ts';
-import { frameKey, stackOf } from './tree.ts';
-import type { Config, Model, Node, Thread } from './types.ts';
+import type { Config, Model, Node } from './types.ts';
 import { diffWindows, hottest, splitWindows, windowInfos, type FrameDelta, type Split, type WindowInfo } from './windows.ts';
 
 /**
@@ -43,14 +44,18 @@ export interface Hotspot {
 export interface Analysis {
     model: Model;
     time: TimeSplit;
+    /** Runtime facts the frame list cannot show. Null when spark sent no statistics. */
+    environment: Environment | null;
     windows: WindowInfo[];
     split: Split;
     regressions: Hotspot[];
     hot: Hotspot[];
-    /** Everything attributable to code we own, ranked by self time — the micro-opt worklist. */
+    /** Everything attributable to code we own, ranked by self time. The micro-opt worklist. */
     ours: Hotspot[];
     oursShare: number;
     ownerShares: Array<{ owner: Owner; share: number }>;
+    /** Active time per thread, biggest first. The complement to ownerShares. */
+    threadTimes: ThreadTime[];
     packs: string[];
     ruleCount: number;
     threadCount: number;
@@ -58,47 +63,6 @@ export interface Analysis {
 
 function displayStack(stack: Node[], limit = 24): string[] {
     return stack.slice(0, limit).map((n) => `${n.className}.${n.methodName}${n.lineNumber ? `:${n.lineNumber}` : ''}`);
-}
-
-/**
- * frameKey -> every node carrying that frame, across all threads. Built once per
- * analysis. Without this, finding a frame's nodes meant scanning every thread's
- * whole pool per lookup — O(frames × total_nodes), which is minutes at 221
- * threads. With it, each lookup is O(1) and the build is a single O(total_nodes)
- * pass.
- */
-type FrameNodeIndex = Map<string, Array<{ thread: Thread; index: number }>>;
-
-function buildFrameNodeIndex(model: Model): FrameNodeIndex {
-    const idx: FrameNodeIndex = new Map();
-    for (const thread of model.threads) {
-        for (let i = 0; i < thread.nodes.length; i++) {
-            const n = thread.nodes[i]!;
-            const key = frameKey(n.className, n.methodName);
-            let arr = idx.get(key);
-            if (!arr) {
-                arr = [];
-                idx.set(key, arr);
-            }
-            arr.push({ thread, index: i });
-        }
-    }
-    return idx;
-}
-
-function representative(idx: FrameNodeIndex, key: string, windows: WindowInfo[]): { node: Node; stack: Node[] } | null {
-    let best: { node: Node; stack: Node[] } | null = null;
-    let bestSelf = -1;
-    for (const { thread, index } of idx.get(key) ?? []) {
-        const node = thread.nodes[index]!;
-        let self = 0;
-        for (const w of windows) self += node.selfTimes[w.index] ?? 0;
-        if (self > bestSelf) {
-            bestSelf = self;
-            best = { node, stack: stackOf(thread, index) };
-        }
-    }
-    return best;
 }
 
 interface Group {
@@ -111,7 +75,7 @@ interface Group {
     /** Full stack, leaf first, for display. */
     stack: Node[];
     /**
-     * Leaf up to and including the blamed frame — the work OUR method is
+     * Leaf up to and including the blamed frame, the work OUR method is
      * responsible for. Rules match against this, never the full stack: the
      * frames above us are Bukkit/NMS calling in, and matching them made every
      * single row report reflection-hot + dynamic-dispatch, which is noise.
@@ -120,47 +84,27 @@ interface Group {
     topSelf: number;
 }
 
-function groupFor(idx: FrameNodeIndex, classifier: Classifier, delta: FrameDelta, windows: WindowInfo[]): Group {
-    const rep = representative(idx, delta.key, windows);
-    const stack = rep?.stack ?? [];
-    const blamed = blameFrame(stack, classifier);
-
-    if (!blamed) {
-        return {
-            key: delta.key,
-            blame: null,
-            blameLine: 0,
-            lines: new Set(delta.lines),
-            threads: new Set(delta.threads),
-            deltas: [],
-            stack,
-            ownStack: stack,
-            topSelf: 0,
-        };
-    }
-
-    const norm = normaliseClass(blamed.node.className);
-    // a closure's `doCall` is not a name anyone searches for — report the method
-    // the closure was written inside
-    const methodName = norm.declaredIn ?? blamed.node.methodName;
+function groupFor(frame: AttributedFrame): Group {
     return {
-        key: `${norm.className}#${methodName}`,
-        blame: { className: norm.className, methodName, owner: blamed.owner, viaClosure: norm.synthetic },
-        blameLine: blamed.node.lineNumber,
-        lines: new Set(blamed.node.lineNumber ? [blamed.node.lineNumber] : []),
-        threads: new Set(delta.threads),
+        key: frame.groupKey,
+        blame: frame.blame,
+        blameLine: frame.blameLine,
+        lines: new Set(frame.blame ? (frame.blameLine ? [frame.blameLine] : []) : frame.lines),
+        threads: new Set(frame.threads),
         deltas: [],
-        stack,
-        ownStack: stack.slice(0, blamed.depth + 1),
+        stack: frame.stack,
+        ownStack: frame.ownStack,
         topSelf: 0,
     };
 }
 
-function collapse(idx: FrameNodeIndex, classifier: Classifier, deltas: FrameDelta[], windows: WindowInfo[]): Group[] {
+function collapse(attributed: Map<string, AttributedFrame>, deltas: FrameDelta[]): Group[] {
     const groups = new Map<string, Group>();
 
     for (const delta of deltas) {
-        const fresh = groupFor(idx, classifier, delta, windows);
+        const frame = attributed.get(delta.key);
+        if (!frame) continue;
+        const fresh = groupFor(frame);
         let g = groups.get(fresh.key);
         if (!g) {
             g = fresh;
@@ -208,8 +152,8 @@ async function toHotspot(config: Config, index: SourceIndex, rules: Rule[], g: G
         .sort((a, b) => b.delta - a.delta || b.share - a.share);
 
     // Evaluate against the biggest contributor's OWN stack plus the mapped
-    // source, then dedupe — several contributors would otherwise re-report the
-    // same rule.
+    // source, then dedupe, since several contributors would otherwise re-report
+    // the same rule.
     const seen = new Set<string>();
     const findings: Finding[] = [];
     for (const f of evaluate(rules, g.ownStack, source)) {
@@ -244,7 +188,7 @@ export interface AnalyseOptions {
     limit?: number;
     badCount?: number;
     onlyOurs?: boolean;
-    /** Include every frame we own, however small — the micro-optimisation pass. */
+    /** Include every frame we own, however small. The micro-optimisation pass. */
     micro?: boolean;
     packs?: string[];
     minShare?: number;
@@ -265,10 +209,14 @@ export async function analyse(
     const packs = opts.packs ?? (config.rulePacks === 'auto' || !config.rulePacks ? detectPacks(model) : config.rulePacks);
     const rules = resolveRules(packs);
 
-    const frameIndex = buildFrameNodeIndex(model);
+    // Per-node blame, once. Every section below reads from this, so a frame's
+    // time is split across the methods that actually drove it instead of landing
+    // wholesale on whichever call path happened to be heaviest. See blame.ts.
+    const attributedList = attributeFrames(model, classifier);
+    const attributed = new Map(attributedList.map((f) => [f.key, f]));
 
-    const build = async (deltas: FrameDelta[], windows: WindowInfo[], sort: (a: Hotspot, b: Hotspot) => number, cap: number) => {
-        const groups = collapse(frameIndex, classifier, deltas, windows);
+    const build = async (deltas: FrameDelta[], sort: (a: Hotspot, b: Hotspot) => number, cap: number) => {
+        const groups = collapse(attributed, deltas);
         const spots = await Promise.all(groups.map((g) => toHotspot(config, index, rules, g)));
         return spots.filter((h) => (opts.onlyOurs ? h.blame !== null : true)).sort(sort).slice(0, cap);
     };
@@ -277,45 +225,52 @@ export async function analyse(
     // fraction of a percent, and that's exactly what we want to enumerate
     const minShare = opts.minShare ?? (opts.micro ? 0 : 0.002);
 
-    const regressions = await build(
-        diffWindows(model, split, time, { minShare }).filter((d) => d.deltaShare > 0),
-        split.bad,
-        (a, b) => b.deltaShare - a.deltaShare,
-        limit,
-    );
+    // An on-demand profile is one window, so there is no baseline to diff against
+    // and every frame would read as a growth from 0%: the flat profile wearing a
+    // delta. Withhold the section rather than publish a number that means nothing.
+    const regressions = split.baseline.length
+        ? await build(
+              diffWindows(attributedList, split, { minShare }).filter((d) => d.deltaShare > 0),
+              (a, b) => b.deltaShare - a.deltaShare,
+              limit,
+          )
+        : [];
 
-    const hot = await build(hottest(model, time, limit * 8), all, (a, b) => b.badShare - a.badShare, limit);
+    const hot = await build(hottest(attributedList, all, limit * 8), (a, b) => b.badShare - a.badShare, limit);
 
-    // every frame we own, however small — the micro-optimisation worklist. Only
-    // built under --micro: it blame-walks EVERY frame in the profile (minShare 0),
-    // which is the most expensive thing the tool does, and the result is unused
-    // otherwise.
+    // every frame we own, however small: the micro-optimisation worklist
     const ours = opts.micro
         ? (
               await build(
-                  diffWindows(model, { bad: all, baseline: [], metric: 'sampled-time' }, time, { minShare: 0 }),
-                  all,
+                  diffWindows(attributedList, { bad: all, baseline: [], metric: 'sampled-time' }, { minShare: 0 }),
                   (a, b) => b.badShare - a.badShare,
                   200,
               )
           ).filter((h) => h.blame !== null)
         : [];
 
-    const byOwner = new Map<Owner, number>();
-    for (const frame of model.frames.values()) {
-        const owner = classifier.ownerOf(frame.className, frame.methodName);
-        byOwner.set(owner, (byOwner.get(owner) ?? 0) + frame.selfTotal);
-    }
     // shares are over ACTIVE time; 'waiting' is reported separately, not ranked
-    const ownerShares = [...byOwner]
+    const ownerShares = [...ownerSelfTime(model, classifier)]
         .filter(([owner]) => owner !== 'waiting')
         .map(([owner, self]) => ({ owner, share: time.active > 0 ? self / time.active : 0 }))
         .sort((a, b) => b.share - a.share);
     const oursShare = ownerShares.filter((o) => classifier.isOurs(o.owner)).reduce((a, o) => a + o.share, 0);
 
+    // Whether the native rules CAN fire is a property of the JDK build. A named
+    // libjvm frame anywhere in the profile proves symbols resolved; without one,
+    // an empty native:gc share says nothing about the workload.
+    const hasNativeSymbols = [...model.frames.values()].some(
+        (f) => /libjvm/.test(f.className) && f.methodName !== '' && !f.methodName.startsWith('0x'),
+    );
+    const environment = describeEnvironment(model.metadata, {
+        hasNativeSymbols,
+        engine: model.metadata.sampler_engine ?? 'JAVA',
+    });
+
     return {
         model,
         time,
+        environment,
         windows: all,
         split,
         regressions,
@@ -323,6 +278,7 @@ export async function analyse(
         ours,
         oursShare,
         ownerShares,
+        threadTimes: activeByThread(model),
         packs,
         ruleCount: rules.length,
         threadCount: model.threads.length,

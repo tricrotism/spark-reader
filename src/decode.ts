@@ -12,7 +12,7 @@ function loadRoot(): Promise<protobuf.Root> {
         const root = new protobuf.Root();
         // resolve `import "spark/spark.proto"` against our vendored proto dir.
         // protobufjs runs this for the entry files too, which already carry an
-        // absolute path — leave those alone.
+        // absolute path, so leave those alone.
         root.resolvePath = (_origin, target) => (isAbsolute(target) ? target : join(PROTO_DIR, target));
         rootPromise = root.load(
             [join(PROTO_DIR, 'spark', 'spark_sampler.proto'), join(PROTO_DIR, 'spark', 'spark_heap.proto')],
@@ -34,7 +34,7 @@ export type Decoded =
 /**
  * Decode a raw spark protobuf buffer. When `type` is null (a local file carries
  * no content-type) try each decoder and keep the one that yields a coherent
- * result — sampler and heap are structurally distinct enough for this to be safe.
+ * result. Sampler and heap are structurally distinct enough for this to be safe.
  */
 export async function decode(buffer: Buffer, type: SparkType | null): Promise<Decoded> {
     const root = await loadRoot();
@@ -50,7 +50,7 @@ export async function decode(buffer: Buffer, type: SparkType | null): Promise<De
     };
 
     if (type === 'health') {
-        throw new Error('health reports are not supported yet — pass a profiler or heap dump');
+        throw new Error('health reports are not supported yet. Pass a profiler or heap dump.');
     }
 
     if (type && type in MESSAGES) {

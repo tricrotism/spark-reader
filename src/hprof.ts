@@ -3,7 +3,7 @@ import type { HeapData, HeapEntry } from './types.ts';
 
 /**
  * Streaming HPROF (JAVA PROFILE 1.0.x) reader that produces the same flat class
- * histogram spark's heap summary gives — {type, instances, size} per class — so
+ * histogram spark's heap summary gives, {type, instances, size} per class, so
  * a real binary heap dump can feed the existing heap analysis.
  *
  * It deliberately does NOT build the object graph. A full hprof is far too large
@@ -15,8 +15,8 @@ import type { HeapData, HeapEntry } from './types.ts';
  * Format reference: the classic HAT/HPROF binary layout. Records are
  *   u1 tag, u4 time, u4 length, <length bytes body>
  * and the heap-dump body is a stream of sub-records (CLASS/INSTANCE/ARRAY dumps
- * and GC roots). HotSpot's dumpHeap() — what `/spark heapdump`, jcmd
- * GC.heap_dump and -XX:+HeapDumpOnOutOfMemoryError all emit — uses only the
+ * and GC roots). HotSpot's dumpHeap(), what `/spark heapdump`, jcmd
+ * GC.heap_dump and -XX:+HeapDumpOnOutOfMemoryError all emit, uses only the
  * standard tag set handled below.
  */
 
@@ -55,7 +55,7 @@ export async function isHprof(path: string): Promise<boolean> {
     try {
         fh = await open(path, 'r');
     } catch {
-        return false; // not a local file (a bytebin code or URL) — let the normal path handle it
+        return false; // not a local file (a bytebin code or URL); let the normal path handle it
     }
     try {
         const buf = Buffer.alloc(13);
@@ -227,7 +227,7 @@ export async function histogramFromHprof(path: string, onProgress?: Progress): P
         while (!c.eof) {
             await c.need(9);
             const tag = c.u1();
-            c.u4(); // time delta — unused
+            c.u4(); // time delta, unused
             const len = c.u4();
             const bodyEnd = c.abs + len;
 
@@ -276,7 +276,7 @@ export async function histogramFromHprof(path: string, onProgress?: Progress): P
                         const classObjId = readId();
                         c.skip(4 + idSize * 6); // stack trace + super/loader/signers/domain/2 reserved
                         instanceSize.set(classObjId, c.u4());
-                        // Constant pool, then static fields, then instance fields —
+                        // Constant pool, then static fields, then instance fields,
                         // each a counted list whose values we only need to skip.
                         await c.need(2);
                         const cpCount = c.u2();
@@ -310,7 +310,7 @@ export async function histogramFromHprof(path: string, onProgress?: Progress): P
                 }
             }
 
-            // Resync to the record boundary — covers skipped tags and any slack.
+            // Resync to the record boundary, covering skipped tags and any slack.
             if (c.abs !== bodyEnd) c.skip(bodyEnd - c.abs);
 
             if (onProgress && c.abs - lastReport > 256 * 1024 * 1024) {

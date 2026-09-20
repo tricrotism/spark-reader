@@ -7,19 +7,19 @@ import type { Config, Model, Node, SamplerMetadata, Thread } from './types.ts';
 /**
  * Allocation-profile analysis.
  *
- * In ALLOCATION mode spark's `times[]` are BYTES, not milliseconds — and
+ * In ALLOCATION mode spark's `times[]` are BYTES, not milliseconds, and
  * async-profiler records each sample at the JVM primitive that actually
  * allocates (`InstanceKlass::allocate_instance`, `TypeArrayKlass::allocate_common`,
  * …). So nearly all self-bytes pile onto a handful of shared native leaves, and
- * the execution-mode model — which ranks frames by self time — would just report
+ * the execution-mode model, which ranks frames by self time, would just report
  * "InstanceKlass::allocate_instance: 16GB" and show 0 for every method you own.
  *
  * The fix is to attribute per NODE, not per frame: each allocating node's bytes
  * are walked UP its own call stack to the responsible method, and summed there.
  * The responsible method is, in priority order:
  *   1. the nearest frame in a codebase you configured (the real answer);
- *   2. failing that — the profile is from a server whose code you did not
- *      configure — a best-effort judgement: the nearest *application* frame
+ *   2. failing that, when the profile is from a server whose code you did not
+ *      configure, a best-effort judgement: the nearest *application* frame
  *      (a plugin, then unknown app code, then a platform library), skipping the
  *      JVM stubs, invokedynamic glue and generic JDK plumbing that you can't act
  *      on. The report says which mode it used.
@@ -56,11 +56,11 @@ export interface AllocReport {
     ticks: number | null;
     bytesPerTick: number | null;
     windowCount: number;
-    /** Where the allocation originates, by owner — the full picture. */
+    /** Where the allocation originates, by owner. The full picture. */
     ownerBytes: Array<{ owner: Owner; bytes: number; share: number }>;
     oursBytes: number;
     oursShare: number;
-    /** Methods ranked by bytes allocated — the worklist. */
+    /** Methods ranked by bytes allocated. The worklist. */
     sites: AllocSite[];
     packs: string[];
     ruleCount: number;
@@ -79,19 +79,19 @@ function selfBytes(n: Node): number {
  * How blameable a frame is when we have to guess. Higher wins. Your own code is
  * always caught first (tier 1 here would only be reached with no owned frame in
  * the stack), so this ranks the rest: a plugin's own class over unknown app code
- * over a platform library — never the JDK/native plumbing underneath.
+ * over a platform library, and never the JDK or native plumbing underneath.
  */
 function appTier(owner: Owner): number {
     if (owner.startsWith('plugin:')) return 3;
     if (owner === 'other') return 2;
     if (owner === 'minecraft' || owner === 'adventure' || owner === 'netty' || owner === 'groovy') return 1;
-    return 0; // jdk, native*, waiting, unknown — not actionable as an allocator
+    return 0; // jdk, native*, waiting, unknown: not actionable as an allocator
 }
 
 interface Target {
     /** Node the bytes are attributed to. */
     target: number;
-    /** The child of `target` on this path — what it called to allocate. */
+    /** The child of `target` on this path, meaning what it called to allocate. */
     via: number;
 }
 
@@ -151,7 +151,7 @@ function nearestApp(thread: Thread, index: number, classifier: Classifier): Targ
             if (tier > 0) {
                 const cand = { target: cur, via: cur === index ? index : below, tier };
                 if (isVendorLib(n.className)) {
-                    // a shaded dep — remember it, but keep looking for real plugin code
+                    // a shaded dep: remember it, but keep looking for real plugin code
                     if (vendorFallback === null || tier > vendorFallback.tier) vendorFallback = cand;
                 } else if (best === null || tier > best.tier) {
                     best = cand;
@@ -266,7 +266,7 @@ export async function analyseAllocations(
             if (owned) {
                 add(ownedAcc, thread, i, owned, n, self);
             } else {
-                // no configured code in this stack — accumulate the best-effort
+                // no configured code in this stack, so accumulate the best-effort
                 // view so we can fall back to it if NOTHING is owned server-wide
                 const app = nearestApp(thread, i, classifier);
                 if (app) add(appAcc, thread, i, app, n, self);

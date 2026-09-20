@@ -1,13 +1,14 @@
+import type { SelfSeries } from './blame.ts';
 import { isWaiting, type TimeSplit } from './idle.ts';
 import type { Model, WindowStatistics } from './types.ts';
 
 /**
  * Window-level analysis.
  *
- * A window id is unixMillis / 60_000 (ProfilingWindowUtils.unixMillisToWindow),
- * so one window is one minute and spark keeps 60 — the trailing hour. Every
- * node's times[] is indexed positionally against model.windows, so a per-minute
- * slice of the profile is just an array index.
+ * A window id is a 60_000ms slot (ProfilingWindowUtils), so one window is one
+ * minute and spark keeps 60 of them, the trailing hour. Every node's times[] is
+ * indexed positionally against model.windows, so a per-minute slice of the
+ * profile is just an array index.
  *
  * Every share reported here is over ACTIVE time (total minus parked threads).
  * See idle.ts: on a real async wall-clock profile the raw total is ~99.8% idle
@@ -22,7 +23,7 @@ export interface WindowInfo {
     id: number;
     start: Date;
     stats: WindowStatistics | null;
-    /** Active (non-waiting) sampled time in this window — the denominator. */
+    /** Active (non-waiting) sampled time in this window. This is the denominator. */
     active: number;
 }
 
@@ -81,7 +82,7 @@ export interface FrameDelta {
     baselineShare: number;
     /** badShare - baselineShare. Positive means it grew when things got worse. */
     deltaShare: number;
-    /** Self time per tick during the bad windows, in ms — null without tick counts. */
+    /** Self time per tick during the bad windows, in ms. Null without tick counts. */
     badMsPerTick: number | null;
     baselineMsPerTick: number | null;
     badSelf: number;
@@ -89,17 +90,14 @@ export interface FrameDelta {
     threads: string[];
 }
 
-function meanShare(model: Model, key: string, windows: WindowInfo[]): number {
-    const frame = model.frames.get(key);
-    if (!frame || !windows.length) return 0;
+function meanShare(frame: SelfSeries, windows: WindowInfo[]): number {
+    if (!windows.length) return 0;
     let sum = 0;
     for (const w of windows) sum += share(frame.selfByWindow[w.index] ?? 0, w.active);
     return sum / windows.length;
 }
 
-function meanMsPerTick(model: Model, key: string, windows: WindowInfo[]): number | null {
-    const frame = model.frames.get(key);
-    if (!frame) return null;
+function meanMsPerTick(frame: SelfSeries, windows: WindowInfo[]): number | null {
     const usable = windows.filter((w) => (w.stats?.ticks ?? 0) > 0);
     if (!usable.length) return null;
     let sum = 0;
@@ -107,26 +105,26 @@ function meanMsPerTick(model: Model, key: string, windows: WindowInfo[]): number
     return sum / usable.length;
 }
 
-/** Parked frames are not hotspots — there is nothing to optimise about sleeping. */
+/** Parked frames are not hotspots. There is nothing to optimise about sleeping. */
 const isCandidate = (className: string, methodName: string) => !isWaiting(className, methodName);
 
-function toDelta(model: Model, key: string, split: Split, all: WindowInfo[]): FrameDelta | null {
-    const frame = model.frames.get(key);
-    if (!frame) return null;
-
+function toDelta(frame: SelfSeries, split: Split): FrameDelta {
     let badSelf = 0;
     for (const w of split.bad) badSelf += frame.selfByWindow[w.index] ?? 0;
 
+    const badShare = meanShare(frame, split.bad);
+    const baselineShare = meanShare(frame, split.baseline);
+
     return {
-        key,
+        key: frame.key,
         className: frame.className,
         methodName: frame.methodName,
         lines: [...frame.lines].sort((a, b) => a - b),
-        badShare: meanShare(model, key, split.bad),
-        baselineShare: meanShare(model, key, split.baseline),
-        deltaShare: meanShare(model, key, split.bad) - meanShare(model, key, split.baseline),
-        badMsPerTick: meanMsPerTick(model, key, split.bad),
-        baselineMsPerTick: meanMsPerTick(model, key, split.baseline),
+        badShare,
+        baselineShare,
+        deltaShare: badShare - baselineShare,
+        badMsPerTick: meanMsPerTick(frame, split.bad),
+        baselineMsPerTick: meanMsPerTick(frame, split.baseline),
         badSelf,
         selfTotal: frame.selfTotal,
         threads: [...frame.threads],
@@ -139,19 +137,16 @@ function toDelta(model: Model, key: string, split: Split, all: WindowInfo[]): Fr
  * expensive" but "what got worse exactly when the server did".
  */
 export function diffWindows(
-    model: Model,
+    frames: Iterable<SelfSeries>,
     split: Split,
-    time: TimeSplit,
     opts: { minShare?: number } = {},
 ): FrameDelta[] {
     const minShare = opts.minShare ?? 0.002;
-    const all = windowInfos(model, time);
     const out: FrameDelta[] = [];
 
-    for (const [key, frame] of model.frames) {
+    for (const frame of frames) {
         if (!isCandidate(frame.className, frame.methodName)) continue;
-        const d = toDelta(model, key, split, all);
-        if (!d) continue;
+        const d = toDelta(frame, split);
         if (d.badShare < minShare && d.baselineShare < minShare) continue;
         out.push(d);
     }
@@ -160,15 +155,12 @@ export function diffWindows(
 }
 
 /** Frames ranked by flat self time across the whole profile. */
-export function hottest(model: Model, time: TimeSplit, limit = 40): FrameDelta[] {
-    const all = windowInfos(model, time);
+export function hottest(frames: Iterable<SelfSeries>, all: WindowInfo[], limit = 40): FrameDelta[] {
     const whole: Split = { bad: all, baseline: [], metric: 'sampled-time' };
 
-    return [...model.frames.values()]
+    return [...frames]
         .filter((f) => isCandidate(f.className, f.methodName))
         .sort((a, b) => b.selfTotal - a.selfTotal)
         .slice(0, limit)
-        .map((f) => toDelta(model, f.key, whole, all))
-        .filter((d): d is FrameDelta => d !== null)
-        .map((d) => ({ ...d, baselineShare: 0, deltaShare: 0, baselineMsPerTick: null }));
+        .map((f) => ({ ...toDelta(f, whole), baselineShare: 0, deltaShare: 0, baselineMsPerTick: null }));
 }
