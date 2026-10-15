@@ -153,6 +153,53 @@ export function resolve(index: SourceIndex, className: string): Location | null 
     return index.get(className) ?? null;
 }
 
+/**
+ * The frame's method name as written in source. JVM synthetic names wrap it:
+ * `lambda$reload$3` (javac), `reload$lambda$17` (kotlinc), `access$reload`,
+ * `reload$default`. Constructors and static init have no name to search for.
+ */
+export function sourceMethodName(methodName: string): string | null {
+    if (methodName.startsWith('<')) return null;
+    const bare = methodName.replace(/^(?:lambda|access)\$/, '');
+    return bare.split('$')[0] || null;
+}
+
+const DECL_KEYWORDS_NOT_TYPES = '(?!(?:return|new|throw|else|yield|await|case|assert|if|while|for|in|is|as)\\s)';
+
+function methodDecl(name: string): RegExp {
+    const n = name.replace(/[$]/g, '\\$');
+    return new RegExp(
+        '^\\s*(?:@\\w+(?:\\([^)]*\\))?\\s+)*' +
+            '(?:(?:public|private|protected|internal|static|final|abstract|synchronized|override|open|suspend|inline|operator|infix|tailrec|native|default)\\s+)*' +
+            '(?:<[^>]*>\\s+)?' +
+            `(?:fun\\s+(?:<[^>]*>\\s*)?(?:[\\w.<>?]+\\.)?|def\\s+(?:[\\w.<>\\[\\]?]+\\s+)?|${DECL_KEYWORDS_NOT_TYPES}[\\w.<>\\[\\]?,]+\\s+)` +
+            `${n}\\s*\\(`,
+    );
+}
+
+/**
+ * Where to point for a blamed method when spark carries no line number, which
+ * is every frame from the async engine. The class declaration is the fallback,
+ * but it lands on imports and fields, so source rules would scan the wrong code.
+ */
+export async function locate(index: SourceIndex, className: string, methodName: string): Promise<Location | null> {
+    const cls = resolve(index, className);
+    if (!cls) return null;
+    const name = sourceMethodName(methodName);
+    if (!name) return cls;
+    let lines: string[];
+    try {
+        lines = (await readFile(cls.file, 'utf8')).split(/\r?\n/);
+    } catch {
+        return cls;
+    }
+    const decl = methodDecl(name);
+    // the class's own body first, since one file can declare several classes
+    for (let i = cls.line - 1; i < lines.length; i++) if (decl.test(lines[i]!)) return { file: cls.file, line: i + 1 };
+    for (let i = 0; i < cls.line - 1; i++) if (decl.test(lines[i]!)) return { file: cls.file, line: i + 1 };
+    return cls;
+}
+
 export interface SourceLine {
     n: number;
     text: string;

@@ -179,7 +179,7 @@ export const PAPER_RULES: Rule[] = [
         id: 'inventory-full-resend',
         title: 'Full inventory contents resent to the client',
         tags: ['minecraft', 'paper'],
-        trace: /^org\.bukkit\.craftbukkit\.entity\.CraftPlayer#updateInventory$|^net\.minecraft\.world\.inventory\.AbstractContainerMenu#(broadcastChanges|broadcastFullState)$/,
+        trace: /^org\.bukkit\.craftbukkit\.entity\.CraftPlayer#updateInventory$|^net\.minecraft\.world\.inventory\.AbstractContainerMenu#broadcastFullState$/,
         source: /updateInventory\s*\(\s*\)/,
         why: 'updateInventory and broadcastFullState serialise every slot into one packet and send it, a full menu redraw. Called per tick or per click it multiplies by viewers, and each slot pays an ItemStack copy on the way out.',
         fix: 'Set the individual slot and let broadcastChanges() send only the delta. Reserve updateInventory() for genuinely desynced clients, such as after cancelling an event, not as a routine refresh.',

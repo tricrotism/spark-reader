@@ -27,8 +27,12 @@ const WAITING: Array<RegExp> = [
     /^native#\/.*\/libpthread\.so(\.\d+)*$/,
     /^libc\.so(\.\d+)*#(epoll_wait|epoll_pwait2?|__poll|poll|ppoll|select|pselect6?|accept4?|futex|futex_wait)$/,
     /^libc\.so(\.\d+)*#(pthread_cond_wait|pthread_cond_timedwait|pthread_join|nanosleep|clock_nanosleep)$/,
+    // glibc 2.34+ resolves the same waits to its internal names, the futex leaf
+    // under every park, monitor wait and semaphore wait
+    /^libc\.so(\.\d+)*#(__futex_abstimed_wait_common(64)?|__futex_abstimed_wait_cancelable64|_+pthread_cond_(timed)?wait(64)?|__pthread_clockjoin_ex|__new_sem_wait_slow64.*)$/,
     /^libpthread\.so(\.\d+)*#/,
     // JVM-level parking primitives
+    /^libjvm\.so#SafepointSynchronize::block$/,
     /^jdk\.internal\.misc\.Unsafe#park$/,
     /^sun\.misc\.Unsafe#park$/,
     /^java\.lang\.Object#wait$/,
@@ -46,7 +50,16 @@ const WAITING: Array<RegExp> = [
  * do; reading the terminal is a thread waiting for a human to type. Both land on
  * the same libc leaf, and async-profiler resolves no argument to tell them apart.
  */
-const BLOCKING_READ = /^libc\.so(\.\d+)*#(read|__read|readv|pread|pread64|recv|recvfrom)$/;
+const BLOCKING_READ = /^libc\.so(\.\d+)*#(read|__read|__GI___read|readv|pread|pread64|recv|recvfrom)$/;
+
+/**
+ * Netty's io_uring transport waits for completions inside io_uring_enter, which
+ * async-profiler resolves to a bare libc syscall. Under ioUringEnter it is the
+ * io_uring form of epoll_wait, and read as work it put ~4.6% of active time on
+ * four idle IO threads.
+ */
+const BARE_SYSCALL = /^libc\.so(\.\d+)*#syscall$/;
+const SYSCALL_WAITING_UNDER = /^io\.netty\.channel\.uring\.Native#ioUringEnter$/;
 
 /**
  * Callers that make a blocking read idle. Matched against any ancestor frame.
@@ -58,12 +71,34 @@ const BLOCKING_READ = /^libc\.so(\.\d+)*#(read|__read|readv|pread|pread64|recv|r
  *
  * Structural rather than by thread name: jline is a line reader, so a blocking
  * read underneath it is always waiting on input, on any fork.
+ *
+ * Without a tty (Pterodactyl, docker) terminalconsole skips jline and reads
+ * System.in through a BufferedReader, so jline never appears. System$In is the
+ * Java 25 frame, SimpleTerminalConsole covers JDKs that read FileInputStream
+ * directly. A blocking UDP receive is a socket waiting for its next packet, the
+ * datagram form of accept. Missing both put 49% of "active" time on two idle
+ * threads in a 667-thread GolemPaper profile.
  */
 const WAITING_UNDER: Array<RegExp> = [
     /^org\.jline\./,
     /^java\.io\.Console#/,
     /^jdk\.internal\.io\.JdkConsole/,
+    /^java\.lang\.System\$In#/,
+    /^net\.minecrell\.terminalconsole\.SimpleTerminalConsole#readCommands$/,
+    /^sun\.nio\.ch\.DatagramChannelImpl#blockingReceive$/,
 ];
+
+/**
+ * A thread stopped for a safepoint is waiting out a VM operation, usually a GC
+ * pause. Its leaf is a bare libc syscall (the futex under LinuxWaitBarrier) that
+ * names nothing, so it is recognised by this frame above it. Counted as work, one
+ * pause was charged to every thread it stopped: on a 228-thread profile it ranked
+ * as the top hotspot at 7.9% of active time.
+ */
+const SAFEPOINT_WAIT = /^libjvm\.so#SafepointSynchronize::block$/;
+
+/** Safepoint waits only sit under native frames, so the walk stops at the first Java one. */
+const NATIVE_FRAME = /^(native|lib[\w.-]+\.so(\.\d+)*)$/;
 
 /** Native frames that ARE real work, and stay in the denominator. */
 const NATIVE_WORK: Array<{ pattern: RegExp; kind: 'gc' | 'jit' | 'vm' }> = [
@@ -84,11 +119,20 @@ export function isWaiting(className: string, methodName: string): boolean {
  */
 export function resolveWaiting(nodes: Node[], node: Node): boolean {
     if (isWaiting(node.className, node.methodName)) return true;
-    if (!BLOCKING_READ.test(`${node.className}#${node.methodName}`)) return false;
+
+    if (NATIVE_FRAME.test(node.className)) {
+        for (let up = node.parent; up >= 0 && NATIVE_FRAME.test(nodes[up]!.className); up = nodes[up]!.parent) {
+            if (SAFEPOINT_WAIT.test(`${nodes[up]!.className}#${nodes[up]!.methodName}`)) return true;
+        }
+    }
+
+    const leaf = `${node.className}#${node.methodName}`;
+    const under = BLOCKING_READ.test(leaf) ? WAITING_UNDER : BARE_SYSCALL.test(leaf) ? [SYSCALL_WAITING_UNDER] : null;
+    if (!under) return false;
 
     for (let up = node.parent; up >= 0; up = nodes[up]!.parent) {
         const key = `${nodes[up]!.className}#${nodes[up]!.methodName}`;
-        if (WAITING_UNDER.some((p) => p.test(key))) return true;
+        if (under.some((p) => p.test(key))) return true;
     }
     return false;
 }

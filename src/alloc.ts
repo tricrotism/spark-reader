@@ -1,6 +1,6 @@
 import { isGlue, normaliseClass, type Classifier, type Owner } from './attribute.ts';
 import { evaluate, type Finding, type Rule } from './rules/index.ts';
-import { readAround, repoRelative, resolve, type SourceIndex, type SourceLine } from './source.ts';
+import { locate, readAround, repoRelative, type SourceIndex, type SourceLine } from './source.ts';
 import { stackOf } from './tree.ts';
 import type { Config, Model, Node, SamplerMetadata, Thread } from './types.ts';
 
@@ -290,7 +290,7 @@ export async function analyseAllocations(
 
             let location: AllocSite['location'] = null;
             let source: SourceLine[] = [];
-            const resolved = resolve(index, acc.blame.className);
+            const resolved = await locate(index, acc.blame.className, acc.blame.methodName);
             if (resolved) {
                 const line = acc.blameLine || resolved.line;
                 location = { file: resolved.file, line };

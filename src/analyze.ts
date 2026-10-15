@@ -3,7 +3,7 @@ import { attributeFrames, ownerSelfTime, type AttributedFrame } from './blame.ts
 import { describeEnvironment, type Environment } from './environment.ts';
 import { activeByThread, splitTime, type ThreadTime, type TimeSplit } from './idle.ts';
 import { detectPacks, evaluate, resolveRules, type Finding, type Rule } from './rules/index.ts';
-import { readAround, repoRelative, resolve, type SourceIndex, type SourceLine } from './source.ts';
+import { locate, readAround, repoRelative, type SourceIndex, type SourceLine } from './source.ts';
 import type { Config, Model, Node } from './types.ts';
 import { diffWindows, hottest, splitWindows, windowInfos, type FrameDelta, type Split, type WindowInfo } from './windows.ts';
 
@@ -137,10 +137,9 @@ async function toHotspot(config: Config, index: SourceIndex, rules: Rule[], g: G
     let source: SourceLine[] = [];
 
     if (g.blame) {
-        const found = resolve(index, g.blame.className);
+        const found = await locate(index, g.blame.className, g.blame.methodName);
         if (found) {
-            // spark's line number is authoritative when present; the index only
-            // knows where the class was declared
+            // spark's line number is authoritative when present
             const line = g.blameLine || found.line;
             location = { file: found.file, line };
             source = await readAround(found.file, line, 5);

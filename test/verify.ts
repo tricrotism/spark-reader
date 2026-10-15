@@ -997,3 +997,197 @@ test('a blocking read is idle under the console and work under a region file', a
         'only the real read survives into the frame table, so it cannot rank as the hottest frame on the server',
     );
 });
+
+test('stdin without jline and a blocking UDP receive are idle', async () => {
+    const { activeByThread } = await import('../src/idle.ts');
+
+    const data = {
+        metadata: {},
+        time_windows: [1],
+        threads: [
+            {
+                name: 'Server console handler',
+                times: [300],
+                children_refs: [0],
+                children: [
+                    { class_name: 'net.minecrell.terminalconsole.SimpleTerminalConsole', method_name: 'readCommands', times: [300], children_refs: [1] },
+                    { class_name: 'java.io.BufferedReader', method_name: 'readLine', times: [300], children_refs: [2] },
+                    { class_name: 'java.lang.System$In', method_name: 'read', times: [300], children_refs: [3] },
+                    { class_name: 'java.io.FileInputStream', method_name: 'readBytes', times: [300], children_refs: [4] },
+                    { class_name: 'libc.so.6', method_name: 'read', times: [300], children_refs: [] },
+                ],
+            },
+            {
+                name: 'VoiceChatServerThread',
+                times: [300],
+                children_refs: [0],
+                children: [
+                    { class_name: 'java.net.DatagramSocket', method_name: 'receive', times: [300], children_refs: [1] },
+                    { class_name: 'sun.nio.ch.DatagramChannelImpl', method_name: 'blockingReceive', times: [300], children_refs: [2] },
+                    { class_name: 'sun.nio.ch.DatagramChannelImpl', method_name: 'receive0', times: [300], children_refs: [3] },
+                    { class_name: 'libc.so.6', method_name: 'recvfrom', times: [300], children_refs: [] },
+                ],
+            },
+            {
+                name: 'Server thread',
+                times: [50],
+                children_refs: [0],
+                children: [
+                    { class_name: 'net.minecraft.server.level.ServerLevel', method_name: 'tick', times: [50], children_refs: [] },
+                ],
+            },
+        ],
+    } as unknown as SamplerData;
+
+    assert.deepEqual(
+        activeByThread(buildModel(data)).map((r) => [r.name, r.total, r.active]),
+        [
+            ['Server thread', 50, 50],
+            ['Server console handler', 300, 0],
+            ['VoiceChatServerThread', 300, 0],
+        ],
+        'stacks copied from a GolemPaper profile: both threads sat in a syscall all hour waiting for input',
+    );
+});
+
+test('glibc internal futex waits and the io_uring completion wait are idle', async () => {
+    const { activeByThread } = await import('../src/idle.ts');
+
+    const data = {
+        metadata: {},
+        time_windows: [1],
+        threads: [
+            {
+                name: 'ForkJoinPool-4-worker-1',
+                times: [300],
+                children_refs: [0],
+                children: [
+                    { class_name: 'jdk.internal.misc.Unsafe', method_name: 'park', times: [300], children_refs: [1] },
+                    { class_name: 'libjvm.so', method_name: 'Unsafe_Park', times: [300], children_refs: [2] },
+                    { class_name: 'libjvm.so', method_name: 'Parker::park', times: [300], children_refs: [3] },
+                    { class_name: 'libc.so.6', method_name: '___pthread_cond_wait', times: [300], children_refs: [4] },
+                    { class_name: 'libc.so.6', method_name: '__futex_abstimed_wait_common', times: [300], children_refs: [] },
+                ],
+            },
+            {
+                name: 'Netty IO_Uring IO #0',
+                times: [300],
+                children_refs: [0],
+                children: [
+                    { class_name: 'io.netty.channel.uring.Native', method_name: 'ioUringEnter', times: [300], children_refs: [1] },
+                    { class_name: 'native', method_name: '/tmp/libnetty_transport_native_io_uring42_x86_64.so', times: [300], children_refs: [2] },
+                    { class_name: 'libc.so.6', method_name: 'syscall', times: [300], children_refs: [] },
+                ],
+            },
+            {
+                name: 'Server thread',
+                times: [50],
+                children_refs: [0],
+                children: [
+                    { class_name: 'net.minecraft.server.level.ServerLevel', method_name: 'tick', times: [40], children_refs: [1] },
+                    { class_name: 'libc.so.6', method_name: 'syscall', times: [10], children_refs: [] },
+                ],
+            },
+            {
+                name: 'Server console handler',
+                times: [300],
+                children_refs: [0],
+                children: [
+                    { class_name: 'java.lang.System$In', method_name: 'read', times: [300], children_refs: [1] },
+                    { class_name: 'java.io.FileInputStream', method_name: 'readBytes', times: [300], children_refs: [2] },
+                    { class_name: 'libc.so.6', method_name: '__GI___read', times: [300], children_refs: [] },
+                ],
+            },
+        ],
+    } as unknown as SamplerData;
+
+    assert.deepEqual(
+        activeByThread(buildModel(data)).map((r) => [r.name, r.total, r.active]),
+        [
+            ['Server thread', 50, 50],
+            ['ForkJoinPool-4-worker-1', 300, 0],
+            ['Netty IO_Uring IO #0', 300, 0],
+            ['Server console handler', 300, 0],
+        ],
+        'stacks copied from a GolemPaper profile on glibc 2.34+; a bare syscall outside io_uring stays work',
+    );
+});
+
+test('a thread stopped at a safepoint is waiting, not burning a bare libc syscall', async () => {
+    const { activeByThread } = await import('../src/idle.ts');
+
+    const data = {
+        metadata: {},
+        time_windows: [1],
+        threads: [
+            {
+                name: 'Netty Epoll IO',
+                times: [90],
+                children_refs: [0],
+                children: [
+                    { class_name: 'io.netty.channel.epoll.Native', method_name: 'epollWait0', times: [90], children_refs: [1] },
+                    { class_name: 'libjvm.so', method_name: 'JavaThread::check_special_condition_for_native_trans', times: [90], children_refs: [2] },
+                    { class_name: 'libjvm.so', method_name: 'SafepointSynchronize::block', times: [90], children_refs: [3] },
+                    { class_name: 'libjvm.so', method_name: 'LinuxWaitBarrier::wait', times: [90], children_refs: [4] },
+                    { class_name: 'libc.so.6', method_name: 'syscall', times: [90], children_refs: [] },
+                ],
+            },
+            {
+                name: 'Server thread',
+                times: [20],
+                children_refs: [0],
+                children: [
+                    { class_name: 'net.minecraft.server.level.ServerLevel', method_name: 'tick', times: [20], children_refs: [1] },
+                    { class_name: 'libc.so.6', method_name: 'syscall', times: [20], children_refs: [] },
+                ],
+            },
+        ],
+    } as unknown as SamplerData;
+
+    const model = buildModel(data);
+    assert.deepEqual(
+        activeByThread(model).map((r) => [r.name, r.total, r.active]),
+        [
+            ['Server thread', 20, 20],
+            ['Netty Epoll IO', 90, 0],
+        ],
+        'the GC pause stalls the thread without it doing any work; a syscall outside a safepoint still counts',
+    );
+    assert.equal(model.frames.get('libc.so.6#syscall')?.selfTotal, 20, 'the safepoint wait cannot rank as a hotspot');
+});
+
+test('inventory-full-resend fires on full resends, not on the per-tick delta it recommends', async () => {
+    const { PAPER_RULES } = await import('../src/rules/paper.ts');
+    const rule = PAPER_RULES.find((r) => r.id === 'inventory-full-resend')!;
+
+    assert.ok(rule.trace!.test('net.minecraft.world.inventory.AbstractContainerMenu#broadcastFullState'));
+    assert.ok(rule.trace!.test('org.bukkit.craftbukkit.entity.CraftPlayer#updateInventory'));
+    assert.ok(!rule.trace!.test('net.minecraft.world.inventory.AbstractContainerMenu#broadcastChanges'));
+});
+
+test('an async-engine frame with no line number points at the method, not the class header', async () => {
+    const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { locate } = await import('../src/source.ts');
+
+    const dir = await mkdtemp(join(tmpdir(), 'spark-locate-'));
+    try {
+        await mkdir(join(dir, 'src'), { recursive: true });
+        await writeFile(
+            join(dir, 'src', 'S.kt'),
+            'package d\nimport java.io.File\nclass S(val f: File) {\n    var lastModified = 0L\n    fun reload() {\n        if (f.lastModified() != lastModified) return\n    }\n    fun lastModified(): Long {\n        return f.lastModified()\n    }\n}\n',
+        );
+        await writeFile(join(dir, 'src', 'G.groovy'), 'package d\nclass G {\n    static void main(String[] args) {\n        sendInfo(1)\n    }\n    static void sendInfo(int n) {}\n}\n');
+        const config: Config = { rulePacks: 'auto', codebases: [{ name: 'd', path: dir, sourceRoots: ['src'], packages: ['d.'], extensions: ['.kt', '.groovy'] }] };
+        const index = await buildIndex(config);
+
+        assert.equal((await locate(index, 'd.S', 'lastModified'))!.line, 8, 'skips the property and the call, lands on the fun');
+        assert.equal((await locate(index, 'd.S', 'reload$lambda$17'))!.line, 5, 'kotlinc lambda names resolve to their enclosing method');
+        assert.equal((await locate(index, 'd.S', 'lambda$reload$3'))!.line, 5, 'javac lambda names resolve too');
+        assert.equal((await locate(index, 'd.G', 'sendInfo'))!.line, 6, 'a bare call is not a declaration');
+        assert.equal((await locate(index, 'd.S', '<init>'))!.line, 3, 'constructors fall back to the class');
+        assert.equal((await locate(index, 'd.S', 'missing'))!.line, 3, 'unknown methods fall back to the class');
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});
