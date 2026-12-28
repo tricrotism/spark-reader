@@ -24,7 +24,7 @@ import { buildClassifier } from '../src/attribute.ts';
 import { splitTime } from '../src/idle.ts';
 import { decode } from '../src/decode.ts';
 import { analyseHeap } from '../src/heap.ts';
-import { buildIndex } from '../src/source.ts';
+import { buildIndex, loadIndex } from '../src/source.ts';
 import { buildModel } from '../src/tree.ts';
 import type { Config, SamplerData, HeapData } from '../src/types.ts';
 
@@ -109,6 +109,31 @@ test('maps the blamed method back to real source', async () => {
     // owner is the configured codebase name, so this works for any repo
     assert.equal(top.blame?.owner, 'mchub2');
     assert.ok(top.source.length > 0, 'source excerpt was read');
+});
+
+test('the index cache survives a run with no codebases and notices a file swapped for an older one', async () => {
+    const { mkdtemp, rm, stat, utimes, writeFile } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const cache = join(process.cwd(), '.cache', 'source-index.json');
+    const dir = await mkdtemp(join(tmpdir(), 'spark-index-'));
+    try {
+        const file = join(dir, 'A.java');
+        await writeFile(file, 'package d;\nclass A {}\n');
+        await writeFile(join(dir, 'B.java'), 'package d;\nclass B {}\n');
+        const config: Config = { rulePacks: 'auto', codebases: [{ name: 'd', path: dir, sourceRoots: ['.'], packages: ['d.'], extensions: ['.java'] }] };
+        assert.ok((await loadIndex(config)).has('d.A'));
+
+        const before = await readFile(cache, 'utf8');
+        assert.equal((await loadIndex({ ...config, codebases: [] })).size, 0);
+        assert.equal(await readFile(cache, 'utf8'), before, 'the cache is untouched');
+
+        await writeFile(file, 'package d;\nclass Renamed {}\n');
+        const old = new Date((await stat(join(dir, 'B.java'))).mtimeMs - 60_000);
+        await utimes(file, old, old);
+        assert.ok((await loadIndex(config)).has('d.Renamed'), 'the older file is indexed again');
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
 });
 
 test('fires the CLAUDE.md rules the trace actually proves', async () => {

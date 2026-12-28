@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile, readdir, stat, mkdir, writeFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import type { Codebase, Config } from './types.ts';
@@ -114,19 +115,19 @@ export async function buildIndex(config: Config): Promise<SourceIndex> {
 
 const CACHE = join(process.cwd(), '.cache', 'source-index.json');
 
-/** Cheap enough to recompute every run: file count + newest mtime across the roots. */
+/** Cheap enough to recompute every run: path, size and mtime of every file across the roots, in scan order. */
 async function signature(config: Config): Promise<string> {
-    let count = 0;
-    let newest = 0;
+    const hash = createHash('sha1');
     for await (const found of sourceFiles(config)) {
-        count++;
         const s = await stat(found.file);
-        if (s.mtimeMs > newest) newest = s.mtimeMs;
+        hash.update(`${found.root}\0${found.file}\0${s.size}\0${s.mtimeMs}\n`);
     }
-    return `${count}:${Math.round(newest)}`;
+    return hash.digest('hex');
 }
 
+/** With no codebases the index is empty and the cache is left alone, so a metadata-only run does not wipe it. */
 export async function loadIndex(config: Config, opts: { refresh?: boolean } = {}): Promise<SourceIndex> {
+    if (!config.codebases.length) return new Map();
     const sig = await signature(config);
     if (!opts.refresh) {
         try {
